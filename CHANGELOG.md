@@ -4,6 +4,32 @@ All notable changes to **Aperire** are documented in this file. Subsequent relea
 
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6](https://github.com/sayakaho/Aperire/compare/v0.1.5...v0.1.6) (2026-12-14)
+
+
+### Features
+
+* **i18n:** add Traditional Chinese (zh-rTW) localization ([3e0c0d8](https://github.com/sayakaho/Aperire/commit/3e0c0d8df2fec48375ad15339e1a50d82d978655))
+
+
+### Bug Fixes
+
+* **library:** prevent stale loadData snapshot from overwriting observed book updates ([e44b27b](https://github.com/sayakaho/Aperire/commit/e44b27b4c59a64479cc6ebebfe58cc13afa5e044))
+* **reader:** latch predictive back progress across chrome, dock sub-panels, and modal sheets ([11e03c1](https://github.com/sayakaho/Aperire/commit/11e03c16396438d9655fbaf6f028734b7dc7f209))
+* **reader:** remove scroll content-visibility drift and sync live pagination extent ([11b4f0c](https://github.com/sayakaho/Aperire/commit/11b4f0ccbeff1ed36e459d79b6e97a036b43c693))
+* **reader:** synchronize WebView and Compose theme transitions ([65d72ca](https://github.com/sayakaho/Aperire/commit/65d72cabf988756206a0a238db20eab3846133d2))
+
+
+### Performance Improvements
+
+* **reader:** optimize power usage across WebView lifecycle, ARR refresh rate, and ambient VSync ([102ff17](https://github.com/sayakaho/Aperire/commit/102ff170032ee5715a1014a661e0bd28109b1998))
+
+
+### Refactoring
+
+* **about:** remove format and license badge row from hero card ([750df2f](https://github.com/sayakaho/Aperire/commit/750df2fc98f9fcb37b03de9a95fb6fbd6689939c))
+* **tts:** introduce dual-track backend pipeline and optimize playback loop ([4a1dffd](https://github.com/sayakaho/Aperire/commit/4a1dffd64ca38a15978c3a0e836399a18741a619))
+
 ## [0.1.5](https://github.com/sayakaho/Aperire/compare/v0.1.4...v0.1.5) (2026-12-13)
 
 
