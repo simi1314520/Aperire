@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Canvas
+import android.os.Build
 import android.os.SystemClock
 import android.view.ActionMode
 import android.view.MotionEvent
@@ -46,6 +47,36 @@ open class ReaderWebView(context: Context) : WebView(context) {
 
     var touchPhase: TouchPipelinePhase = TouchPipelinePhase.Idle
         private set
+
+    private var autoScrollHighRefreshActive: Boolean = false
+    private var autoScrollContentVelocityPxPerSec: Float = 0f
+
+    /**
+     * 自动滚动期间在真正逐帧重绘的 WebView 上请求高刷新率（Android 15+ ARR）。
+     * ViewGroup.setRequestedFrameRate 不会自动传播到子 View，必须直接投到 ReaderWebView；
+     * 同时记录物理像素/秒速度，供 draw() 每帧刷新 frameContentVelocity。
+     */
+    fun applyAutoScrollFrameRate(active: Boolean, contentVelocityPxPerSec: Float) {
+        val velocity = if (active) {
+            if (contentVelocityPxPerSec.isFinite() && contentVelocityPxPerSec > 0f) {
+                contentVelocityPxPerSec
+            } else {
+                0f
+            }
+        } else {
+            0f
+        }
+        if (autoScrollHighRefreshActive == active && autoScrollContentVelocityPxPerSec == velocity) return
+        autoScrollHighRefreshActive = active
+        autoScrollContentVelocityPxPerSec = velocity
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) return
+        requestedFrameRate = if (active) {
+            View.REQUESTED_FRAME_RATE_CATEGORY_HIGH
+        } else {
+            View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT
+        }
+        frameContentVelocity = velocity
+    }
 
     override fun startActionMode(callback: ActionMode.Callback?): ActionMode? = null
     override fun startActionMode(callback: ActionMode.Callback?, type: Int): ActionMode? = null
@@ -96,6 +127,14 @@ open class ReaderWebView(context: Context) : WebView(context) {
     }
 
     override fun draw(canvas: Canvas) {
+        if (
+            autoScrollHighRefreshActive &&
+            autoScrollContentVelocityPxPerSec > 0f &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM
+        ) {
+            // ARR 约定：滚动内容速度会在每次 View 重绘后重置，需要逐帧重新上报。
+            frameContentVelocity = autoScrollContentVelocityPxPerSec
+        }
         super.draw(canvas)
         var needsInvalidate = false
         val w = width.toFloat()
@@ -188,6 +227,7 @@ open class ReaderWebView(context: Context) : WebView(context) {
     }
 
     fun resetOverscrollState() {
+        applyAutoScrollFrameRate(false, 0f)
         touchPhase = TouchPipelinePhase.Idle
         horizontalDecided = false
         multiTouchSeen = false

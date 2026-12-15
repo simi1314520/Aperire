@@ -54,6 +54,7 @@ import com.dollchestra.aperire.ui.designsystem.theme.AperireHaptics
 import com.dollchestra.aperire.ui.designsystem.theme.LocalPowerSaveMode
 import com.dollchestra.aperire.ui.reader.LocalReadingColors
 import com.dollchestra.aperire.ui.reader.ReaderAutoTurnEffect
+import com.dollchestra.aperire.ui.reader.ReaderAutoScrollHighRefreshEffect
 import com.dollchestra.aperire.ui.reader.ReaderFrameRateEffect
 import com.dollchestra.aperire.ui.reader.ReaderFrameRateMode
 import com.dollchestra.aperire.ui.reader.ReaderNavigationPhase
@@ -164,6 +165,7 @@ fun ReaderWebCanvas(
 
     val sessionKey = book.bookUuid.ifBlank { book.id.toString() }
     val activeWebViewHolder = remember(sessionKey) { AcquiredWebViewHolder() }
+    var activeWebView by remember(sessionKey) { mutableStateOf<ReaderWebView?>(null) }
     lateinit var pageTurnController: NativePageTurnController
 
     val controller = remember(sessionKey) {
@@ -471,9 +473,30 @@ fun ReaderWebCanvas(
     }.collectAsState()
     val isScrollMode = settings.pageMode == PageMode.Scroll
     val isPageTurnAnimating = pageTurnController.activeTransition != null
+    val autoScrollFrameRateActive = autoScrollActive && !isPowerSaveMode
+    val autoScrollContentVelocityPxPerSec = remember(
+        autoScrollFrameRateActive,
+        settings.autoScrollSpeedLinesPerMinute,
+        settings.fontSizeSp,
+        settings.lineHeightMultiplier,
+        density,
+    ) {
+        if (!autoScrollFrameRateActive) {
+            0f
+        } else {
+            val lineHeightCssPx = settings.fontSizeSp * settings.lineHeightMultiplier
+            val cssPxPerSecond = (settings.autoScrollSpeedLinesPerMinute * lineHeightCssPx) / 60f
+            (cssPxPerSecond * density).coerceAtLeast(0f)
+        }
+    }
+    ReaderAutoScrollHighRefreshEffect(
+        active = autoScrollFrameRateActive,
+        webView = activeWebView,
+        contentVelocityPxPerSec = autoScrollContentVelocityPxPerSec,
+    )
     val readerFrameRateMode = when {
         // 自动滚动期间向系统请求高刷新率档位，让 rAF 时间线与屏幕 vsync 对齐、单帧步长更小。
-        autoScrollActive && !isPowerSaveMode -> ReaderFrameRateMode.High
+        autoScrollFrameRateActive -> ReaderFrameRateMode.High
         isScrollMode -> ReaderFrameRateMode.Default
         isPageTurnAnimating || isPullOverlayActive || showControls || isCoverOverlayActive ->
             if (isPowerSaveMode) ReaderFrameRateMode.Normal else ReaderFrameRateMode.High
@@ -493,6 +516,7 @@ fun ReaderWebCanvas(
                 factory = { ctx ->
                     val acquired = ReaderEngineWarmup.acquireWebView(ctx, controller.bridgeHandler)
                     activeWebViewHolder.value = acquired
+                    activeWebView = acquired.webView
                     acquiredFromPool = acquired.acquiredFromPool
                     acquired.webView.apply {
                         applyWebBackground(this)
@@ -629,6 +653,7 @@ fun ReaderWebCanvas(
                     val acquired = activeWebViewHolder.value
                     if (acquired != null && acquired.webView === webView) {
                         activeWebViewHolder.value = null
+                        activeWebView = null
                         ReaderEngineWarmup.releaseWebView(
                             acquired = acquired,
                             crashed = renderProcessCrashed || !healthyForPool,

@@ -31,6 +31,7 @@ class AutoScrollHarness {
     scrollHeightReads = 0;
     listeners = new Map<string, Set<(event: any) => void>>();
     htmlClasses = new Set<string>();
+    styleProperties = new Map<string, { value: string; priority?: string }>();
     appended: any[] = [];
     private cleanupFns: Array<() => void> = [];
 
@@ -54,6 +55,11 @@ class AutoScrollHarness {
 
         const docEl = {
             get scrollHeight() { harness.scrollHeightReads += 1; return harness.scrollHeight; },
+            style: {
+                setProperty: (name: string, value: string, priority?: string) => {
+                    harness.styleProperties.set(name, { value, priority });
+                },
+            },
             classList: {
                 toggle: (token: string, force?: boolean) => {
                     const next = force === undefined ? !harness.htmlClasses.has(token) : force;
@@ -143,6 +149,7 @@ class AutoScrollHarness {
         this.scrollYReads = 0;
         this.scrollHeightReads = 0;
         this.htmlClasses.clear();
+        this.styleProperties.clear();
         this.appended = [];
     }
 
@@ -169,6 +176,10 @@ class AutoScrollHarness {
         for (const fn of this.listeners.get(type) ?? []) {
             fn(event);
         }
+    }
+
+    async flushTimers(): Promise<void> {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
     }
 }
 
@@ -217,15 +228,18 @@ describe('auto-scroll document scrolling & interaction', () => {
         expect(isAutoScrollEnabled()).toBe(true);
         expect(harness.htmlClasses.has('mr-auto-scrolling')).toBe(true);
 
-        harness.runFor(1000);
-        expect(harness.scrollToCalls.length).toBeGreaterThan(50);
+        // 62 帧 × 16ms = 992ms，便于检查逐帧步长是否均匀。
+        harness.runFor(992, 16);
+        expect(harness.scrollToCalls.length).toBeGreaterThanOrEqual(60);
         const call = harness.scrollToCalls[0];
         expect(call.left).toBe(0);
         expect(call.behavior).toBe('instant');
-        // 200 行/分 * 28px 行高 = 93.33px/s；1 秒后位置按 devicePixelRatio=3 对齐物理像素
-        expect(harness.scrollY).toBeCloseTo(expectedPerSecond, 0);
-        expect(Math.abs(harness.scrollY * 3 - Math.round(harness.scrollY * 3))).toBeLessThan(1e-6);
-        expect(call.top).toBeLessThanOrEqual(harness.scrollY);
+        // 200 行/分 * 28px 行高 = 93.33px/s；连续亚像素落点，逐帧位移应均匀（无物理像素取整抖动）。
+        expect(harness.scrollY).toBeCloseTo((expectedPerSecond * 992) / 1000, 1);
+        const tops = harness.scrollToCalls.map((item) => item.top);
+        expect(tops.some((top) => Math.abs(top * 3 - Math.round(top * 3)) > 1e-4)).toBe(true);
+        const deltas = tops.slice(1).map((top, index) => top - tops[index]);
+        expect(Math.max(...deltas) - Math.min(...deltas)).toBeLessThan(0.01);
     });
 
     it('tap pauses/resumes and swipe keeps paused', () => {
@@ -277,14 +291,17 @@ describe('auto-scroll document scrolling & interaction', () => {
         expect(harness.scrollY).toBeLessThan(200);
     });
 
-    it('keeps steady scrolling free of layout reads and reports progress at 1Hz', () => {
+    it('keeps steady scrolling free of layout reads and reports progress at 1Hz', async () => {
         const progressAt: number[] = [];
         setAutoScrollProgressCallback(() => progressAt.push(harness.now));
         setAutoScroll(true, 200);
         const scrollYReadsAfterStart = harness.scrollYReads;
         const scrollHeightReadsAfterStart = harness.scrollHeightReads;
 
-        harness.runFor(3600);
+        for (let i = 0; i < 4; i += 1) {
+            harness.runFor(1000);
+            await harness.flushTimers();
+        }
 
         expect(harness.scrollYReads).toBe(scrollYReadsAfterStart);
         expect(harness.scrollHeightReads).toBe(scrollHeightReadsAfterStart);
@@ -297,6 +314,28 @@ describe('auto-scroll document scrolling & interaction', () => {
         harness.runFor(1000);
         expect(harness.scrollY).toBeGreaterThan(2000);
         expect(harness.scrollY).toBeLessThan(2200);
+        setAutoScrollProgressCallback(null);
+    });
+
+    it('reapplies the theme background before auto-scroll and flushes progress immediately on pause', () => {
+        readerStore.update('palette', { bgHex: '#000000', fgHex: '#ADADAD', isDark: true });
+        const progressEvents: Array<{ now: number; immediate: boolean }> = [];
+        setAutoScrollProgressCallback((immediate) => {
+            progressEvents.push({ now: harness.now, immediate: Boolean(immediate) });
+        });
+
+        setAutoScroll(true, 200);
+        expect(harness.htmlClasses.has('mr-auto-scrolling')).toBe(true);
+        expect(harness.styleProperties.get('--reader-bg')?.value).toBe('#000000');
+        expect(harness.styleProperties.get('--reader-bg')?.priority).toBe('important');
+
+        harness.runFor(500);
+        harness.emit('touchstart', touchEvent(400, 500));
+        harness.emit('touchend', touchEvent(400, 500, false));
+        expect(isAutoScrollPaused()).toBe(true);
+        const lastEvent = progressEvents.at(-1);
+        expect(lastEvent?.immediate).toBe(true);
+        expect(lastEvent?.now).toBe(harness.now);
         setAutoScrollProgressCallback(null);
     });
 

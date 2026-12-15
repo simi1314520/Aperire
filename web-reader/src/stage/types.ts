@@ -73,7 +73,7 @@ export interface LayoutEngine {
         searchAnchor?: SearchMatchAnchor | null,
         targetAnchor?: string
     ): void;
-    checkScrollState(currentChapterIndex: number): void;
+    checkScrollState(currentChapterIndex: number, immediate?: boolean): void;
     reportProgress(
         current: number,
         max: number,

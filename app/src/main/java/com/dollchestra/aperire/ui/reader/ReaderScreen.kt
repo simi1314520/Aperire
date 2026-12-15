@@ -232,6 +232,9 @@ fun ReaderScreen(
     val activeDockPanel = (chromeMode as? ReaderChromeMode.Controls)?.activePanel ?: ReaderDockPanel.Progress
     val isSearchPanelOpen = activeDockPanel == ReaderDockPanel.ActionConfig(ReaderDockAction.Search)
     val isChromeBlockingReading = isControlsVisible || chromeMode is ReaderChromeMode.Modal
+    LaunchedEffect(isChromeBlockingReading) {
+        viewModel.setReadingChromeBlocking(isChromeBlockingReading)
+    }
     val isContentReady = uiState.contentState is BookContentState.Ready
     val isTerminalFailure = uiState.contentState is BookContentState.Empty || uiState.contentState is BookContentState.Error
     val activeSearchHighlights = if (isSearchPanelOpen) {
@@ -528,6 +531,7 @@ fun ReaderScreen(
                         },
                         onAutoScrollPaused = { viewModel.setAutoScrollEnabled(false) },
                         onAutoScrollPauseState = { paused ->
+                            viewModel.onAutoScrollPausedFromWeb(paused)
                             // 自动阅读暂停时自动显示顶栏/底栏，恢复时隐藏；
                             // 暂停中单击正文仍可恢复，菜单区域可正常操作。
                             chromeMode = when {

@@ -626,7 +626,7 @@ export class ScrollLayout extends BaseLayoutEngine {
         commitOffset(Math.floor(maxScroll * clampedProgress), resolvedBlock);
     }
 
-    checkScrollState(currentChapterIndex: number): void {
+    checkScrollState(currentChapterIndex: number, immediate?: boolean): void {
         if (isAutoScrollDriving()) {
             // 自动滚动中由 auto-scroll 按 1Hz 驱动本函数：直接使用时间线偏移与缓存 metrics，
             // 不读 scrollY / offsetHeight / scrollHeight，避免任何布局读写打断滚动。
@@ -641,7 +641,7 @@ export class ScrollLayout extends BaseLayoutEngine {
                 currentPage,
                 totalPages,
                 ...(snippet ? { snippet } : {})
-            });
+            }, immediate);
             return;
         }
         const currentOffset = this.readLogicalOffset();
@@ -663,7 +663,7 @@ export class ScrollLayout extends BaseLayoutEngine {
             currentPage,
             totalPages,
             ...(snippet ? { snippet } : {})
-        });
+        }, immediate);
     }
 
     reportProgress(

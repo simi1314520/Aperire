@@ -10,6 +10,7 @@ import android.view.WindowManager
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -21,6 +22,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.dollchestra.aperire.domain.reader.ReadingSettings
 import com.dollchestra.aperire.domain.reader.ScreenOrientation
 import com.dollchestra.aperire.ui.navigation.findActivity
+import com.dollchestra.aperire.ui.reader.engine.ReaderWebView
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
@@ -226,4 +228,81 @@ fun ReaderFrameRateEffect(mode: ReaderFrameRateMode) {
         }
         onDispose {}
     }
+}
+
+/**
+ * 自动滚动高刷新率请求（双重保障）：
+ * 1. ARR 投票必须落在真正逐帧重绘的 ReaderWebView 上（ViewGroup 的投票不会自动传播给子 View），
+ *    并由 ReaderWebView.draw 每帧刷新 frameContentVelocity；
+ * 2. Android 15+ 同步设置窗口 preferredRefreshRate 为当前分辨率可用的最高刷新率，
+ *    兼容未实现 ARR 投票、只读取窗口刷新率偏好的 OEM（如 iQOO/OriginOS）。退出/暂停后恢复原值。
+ */
+@Composable
+fun ReaderAutoScrollHighRefreshEffect(
+    active: Boolean,
+    webView: ReaderWebView?,
+    contentVelocityPxPerSec: Float,
+) {
+    val view = LocalView.current
+    val activity = remember(view) { view.context.findActivity() }
+
+    SideEffect {
+        webView?.applyAutoScrollFrameRate(active, contentVelocityPxPerSec)
+    }
+    DisposableEffect(webView) {
+        onDispose {
+            webView?.applyAutoScrollFrameRate(false, 0f)
+        }
+    }
+
+    DisposableEffect(activity, active) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            return@DisposableEffect onDispose {}
+        }
+        val window = activity?.window
+        if (window == null || !active) return@DisposableEffect onDispose {}
+
+        val originalPreferredRefreshRate = window.attributes.preferredRefreshRate
+        val targetRefreshRate = runCatching { resolveHighestSameResolutionRefreshRate(activity) }.getOrNull()
+        if (targetRefreshRate == null || targetRefreshRate <= 0f) {
+            return@DisposableEffect onDispose {}
+        }
+        val currentRefreshRate = runCatching { activity.display?.refreshRate ?: 0f }.getOrDefault(0f)
+        if (targetRefreshRate <= currentRefreshRate + 0.5f) {
+            return@DisposableEffect onDispose {}
+        }
+        val updatedParams = window.attributes
+        if (updatedParams.preferredRefreshRate != targetRefreshRate) {
+            updatedParams.preferredRefreshRate = targetRefreshRate
+            window.attributes = updatedParams
+        }
+        onDispose {
+            val restoredParams = window.attributes
+            if (restoredParams.preferredRefreshRate != originalPreferredRefreshRate) {
+                restoredParams.preferredRefreshRate = originalPreferredRefreshRate
+                window.attributes = restoredParams
+            }
+        }
+    }
+}
+
+private fun resolveHighestSameResolutionRefreshRate(activity: android.app.Activity): Float? {
+    val display = activity.display ?: return null
+    val currentMode = display.mode ?: return null
+    val modes = display.supportedModes ?: return null
+    var best = 0f
+    for (mode in modes) {
+        if (mode == null) continue
+        if (
+            mode.physicalWidth != currentMode.physicalWidth ||
+            mode.physicalHeight != currentMode.physicalHeight
+        ) {
+            continue
+        }
+        val rate = mode.refreshRate
+        if (rate.isFinite() && rate > best) {
+            best = rate
+        }
+    }
+    return best.takeIf { it > 0f }
 }

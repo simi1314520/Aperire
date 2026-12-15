@@ -16,7 +16,10 @@ import { readerStore } from './store';
  *   新章就绪、字体变化、窗口尺寸/内容尺寸失效时刷新一次；外部跳转由 Stage 显式通知。
  * - 不再依赖 scroll 事件回调逐帧检查进度；由本模块按 1Hz 节奏直接驱动进度回调，
  *   宿主进度/页码/状态栏更新降到 1Hz，避免每秒多次重组与 WebView 抢帧。
- * - 落点未跨过物理像素时跳过重复 scrollTo，复用 options 对象避免每帧分配。
+ * - 逐帧应用连续亚像素落点（不做物理像素取整、不跳帧），避免高刷下每帧 2/3 像素交替
+ *   导致的步长抖动与“停一帧再跳一步”；复用 options 对象避免每帧分配。
+ * - 进度回调延迟到下一宏任务（setTimeout 0），不占用 rAF、scrollTo 与当帧提交路径；
+ *   暂停/关闭/章末时同步立即补报，保证宿主拿到最终位置。
  * - 自动滚动期间 Stage 会暂停邻章预取/预解析，暂停或关闭后恢复。
  *
  * 渲染：不再接管/transform 页面，也不冻结真实滚动。残影的根因在宿主侧：
@@ -24,6 +27,8 @@ import { readerStore } from './store';
  * Compose graphicsLayer，逐帧小步长滚动时合成器只叠加新图块、不清掉旧像素。
  * 宿主现已把阅读态 WebView 原生背景设为不透明纸色并去掉常驻离屏层，这里只做
  * 普通文档滚动，并把落点对齐到物理像素，避免连续亚像素位移造成文字重采样发虚。
+ * 注：物理像素取整在 120/144Hz 下会放大步长抖动，现已改为连续亚像素滚动；
+ * 不透明底色仍由原生 WebView 背景 + 页面背景双保险承担。
  */
 
 let enabled = false;
@@ -54,11 +59,11 @@ let virtualOffset = 0;
 let cachedMaxOffset = 0;
 let cachedSpeedPxPerSecond = 0;
 let cachedLineHeightPx = 0;
-let cachedDevicePixelRatio = 1;
 let cachedTypography: unknown = null;
 let metricsDirty = false;
 let lastAppliedOffset = Number.NaN;
 let lastProgressAt = 0;
+let progressReportTimer: ReturnType<typeof setTimeout> | null = null;
 
 const MIN_CHAPTER_RUNTIME_MS = 1500;
 const AUTO_SCROLL_PROGRESS_INTERVAL_MS = 1000;
@@ -73,11 +78,12 @@ type AutoScrollActivityListener = (armed: boolean) => void;
 const activityListeners = new Set<AutoScrollActivityListener>();
 let lastNotifiedArmed = false;
 
-let progressCallback: (() => void) | null = null;
+let progressCallback: ((immediate?: boolean) => void) | null = null;
 
 /** StageManager 注入：按节流节奏上报当前章进度（不再依赖 scroll 事件）。 */
-export function setAutoScrollProgressCallback(callback: (() => void) | null): void {
+export function setAutoScrollProgressCallback(callback: ((immediate?: boolean) => void) | null): void {
     progressCallback = callback;
+    if (!callback) clearScheduledProgressReport();
 }
 
 /** 订阅自动滚动 armed 状态（开启且未暂停）；用于滚动期间暂停邻章预取、暂停后恢复。 */
@@ -129,20 +135,12 @@ function refreshMetrics(): void {
     cachedTypography = readerStore.getState().typography;
     cachedLineHeightPx = lineHeightPx();
     cachedSpeedPxPerSecond = (speedLinesPerMinute * cachedLineHeightPx) / 60;
-    const dpr = window.devicePixelRatio;
-    cachedDevicePixelRatio = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
     metricsDirty = false;
 }
 
 function isScrollModeActive(): boolean {
     const layout = readerStore.getState().layout;
     return layout.mode === 'scroll' && layout.writingMode !== 'vertical-rl';
-}
-
-/** 把滚动落点对齐到物理像素，保留亚像素时间线精度同时避免文字每帧重采样。 */
-function snapToDevicePixel(offset: number): number {
-    const dpr = cachedDevicePixelRatio > 0 ? cachedDevicePixelRatio : 1;
-    return Math.round(offset * dpr) / dpr;
 }
 
 function stopRaf(): void {
@@ -173,9 +171,26 @@ function syncActivityListeners(): void {
     }
 }
 
+function clearScheduledProgressReport(): void {
+    if (progressReportTimer !== null) {
+        clearTimeout(progressReportTimer);
+        progressReportTimer = null;
+    }
+}
+
+/** 进度回调推迟到下一宏任务，避免在 rAF/scrollTo 当帧里同步跨桥与触发宿主更新。 */
+function scheduleProgressReport(): void {
+    if (!progressCallback || progressReportTimer !== null) return;
+    progressReportTimer = setTimeout(() => {
+        progressReportTimer = null;
+        progressCallback?.();
+    }, 0);
+}
+
 function notifyProgressNow(): void {
+    clearScheduledProgressReport();
     lastProgressAt = performance.now();
-    progressCallback?.();
+    progressCallback?.(true);
 }
 
 function updateHint(): void {
@@ -230,6 +245,14 @@ function setEnabled(next: boolean): void {
         paused = false;
         updateHint();
     }
+    if (next) {
+        // 兜底：挂上自动滚动不透明背景前，用当前主题色重写 --reader-bg（纯黑主题为 #000000），
+        // 避免 APPLY_PALETTE 与 SET_AUTO_SCROLL 命令乱序时背景回落到默认 transparent。
+        const paletteBg = readerStore.getState().palette.bgHex;
+        if (paletteBg) {
+            document.documentElement?.style?.setProperty?.('--reader-bg', paletteBg, 'important');
+        }
+    }
     // 自动滚动期间让页面自身也保持不透明纸面，与宿主侧不透明 WebView 背景一致，
     // 让 Chromium 图块按不透明内容光栅化。
     document.documentElement?.classList?.toggle('mr-auto-scrolling', next);
@@ -259,6 +282,7 @@ function onTouchStart(e: TouchEvent): void {
     touchStartAt = performance.now();
     // 按下先冻结自动滚动，手指拖动/滑动由 WebView 原生滚动接管。
     stopRaf();
+    clearScheduledProgressReport();
     if (!paused) {
         const now = performance.now();
         virtualOffset = Math.min(
@@ -367,17 +391,18 @@ function tick(timestamp: number): void {
         cachedMaxOffset,
         anchorOffset + (cachedSpeedPxPerSecond * (timestamp - anchorTime)) / 1000
     );
-    const snapped = snapToDevicePixel(virtualOffset);
-    if (snapped !== lastAppliedOffset) {
-        lastAppliedOffset = snapped;
-        scrollToOptions.top = snapped;
+    // 连续亚像素落点：高刷（120/144Hz）下每帧位移小于 1 CSS px，取整到物理像素会让
+    // 单帧步长在 2/3 物理像素间抖动甚至整帧不动；Chromium 滚动偏移本身就是浮点，直接应用。
+    if (virtualOffset !== lastAppliedOffset) {
+        lastAppliedOffset = virtualOffset;
+        scrollToOptions.top = virtualOffset;
         window.scrollTo(scrollToOptions);
     }
 
     // 进度回传交给时间线统一节流，避免 scroll 事件每帧调度额外 rAF / 宿主重组。
     if (timestamp - lastProgressAt >= AUTO_SCROLL_PROGRESS_INTERVAL_MS) {
         lastProgressAt = timestamp;
-        progressCallback?.();
+        scheduleProgressReport();
     }
 
     if (virtualOffset >= cachedMaxOffset - 0.5) {

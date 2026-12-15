@@ -170,6 +170,7 @@ class ReaderViewModel(
         const val MIN_READING_SESSION_DURATION_MS = 10_000L
         const val PROGRESS_PERSIST_INTERVAL_MS = 3000L
         const val PROGRESS_PERSIST_DEBOUNCE_MS = 300L
+        const val AUTO_SCROLL_UI_UPDATE_INTERVAL_MS = 2000L
         const val FLOW_SUBSCRIPTION_TIMEOUT_MS = 5000L
         const val BOOKMARK_SNIPPET_LENGTH = 50
         const val SEARCH_DEBOUNCE_MS = 250L
@@ -297,7 +298,24 @@ class ReaderViewModel(
     private var loadBookJob: Job? = null
     private var stageTwoJob: Job? = null
     private var lastPersistTime: Long = 0L
+    // 自动滚动期间冻结高频 UI 状态（ReaderScreen/状态栏/侧边轨）更新，降低宿主重组与 WebView 抢帧。
+    // 持久化、阅读统计与 WPM 计算仍按原始进度节奏运行；暂停/切章/退出时立即冲刷最新 UI 进度。
+    private var readingChromeBlocking: Boolean = false
+    private var pendingAutoScrollUiProgress: PendingAutoScrollUiProgress? = null
+    private var pendingAutoScrollWordsPerMinute: Float? = null
+    private var lastAutoScrollUiEmitAt: Long = 0L
     private var watchdogJob: Job? = null
+
+    private data class PendingAutoScrollUiProgress(
+        val chapterIndex: Int,
+        val charOffset: Int,
+        val chapterProgress: Float,
+        val currentPage: Int,
+        val totalPages: Int,
+        val progressPercent: Float,
+        val snippet: String,
+        val epoch: Long,
+    )
     private var jumpHistoryExpiryJob: Job? = null
     private var isJumpTrailMenuExpanded: Boolean = false
     private val currentEpoch = AtomicLong(1L)
@@ -503,6 +521,7 @@ class ReaderViewModel(
         val previousBookId = activeBookId
         if (targetBookId == previousBookId) return
 
+        flushPendingAutoScrollUiProgress()
         val wasSessionTracking = sessionState !is ReadingSessionState.Inactive
         val settledSession = settleReadingSessionOnClear(previousBookId)
         val pendingProgress = currentReadingProgress(previousBookId)
@@ -575,6 +594,7 @@ class ReaderViewModel(
         isJump: Boolean = true,
         recordHistory: Boolean = isJump
     ) {
+        flushPendingAutoScrollUiProgress()
         val state = _uiState.value
         val total = state.chapters.size
         require(chapterIndex in 0 until total) { "Chapter index $chapterIndex out of bounds [0, $total)" }
@@ -942,6 +962,9 @@ class ReaderViewModel(
     }
 
     fun setAutoScrollEnabled(enabled: Boolean) {
+        if (!enabled) {
+            flushPendingAutoScrollUiProgress()
+        }
         viewModelScope.launch {
             if (enabled) {
                 settingsStore.updateAutoTurnEnabled(false)
@@ -1169,32 +1192,13 @@ class ReaderViewModel(
             chapterPageCounts[chapterIndex] = totalPages
         }
 
-        _uiState.update { current ->
-            if (!isProgressEventValid(current, chapterIndex, immediate, epoch)) return@update current
-            val validChapter = current.chapters.isEmpty() || chapterIndex in current.chapters.indices
-            val updatedPhase = when (val currentPhase = current.navigationPhase) {
-                is ReaderNavigationPhase.Idle -> ReaderNavigationPhase.Idle(
-                    confirmedChapterIndex = if (validChapter) chapterIndex else currentPhase.confirmedChapterIndex
-                )
-                is ReaderNavigationPhase.Seeking -> currentPhase
-            }
-            val isIdleWithValidChapter =
-                current.navigationPhase is ReaderNavigationPhase.Idle && chapterIndex in current.chapters.indices
-            current.copy(
-                currentChapterIndex = if (isIdleWithValidChapter) chapterIndex else current.currentChapterIndex,
-                navigationPhase = updatedPhase,
-                currentProgressPercent = percent,
-                currentChapterProgress = chapterProgress,
-                currentCharOffset = charOffset,
-                currentSnippet = snippet.ifBlank {
-                    if (chapterIndex == current.currentChapterIndex) current.currentSnippet else ""
-                },
-                currentPage = if (currentPage > 0) currentPage else current.currentPage,
-                totalPages = if (totalPages > 0) totalPages else current.totalPages
-            )
-        }
-        updateSessionChapter(chapterIndex)
         val now = clockMillis()
+        val throttleAutoScrollUi = !immediate &&
+            settings.value.autoScrollEnabled &&
+            settings.value.pageMode == PageMode.Scroll &&
+            !readingChromeBlocking
+
+        updateSessionChapter(chapterIndex)
         readTracker.tryCommit(
             continuousWindowStartedAt = (sessionState as? ReadingSessionState.Active)?.continuousWindowStartedAt,
             now = now,
@@ -1213,9 +1217,50 @@ class ReaderViewModel(
                 )
                 val updatedWpm = paceTracker.recordProgress(now, effectiveTotalWords, percent)
                 if (updatedWpm != _readingWordsPerMinute.value) {
-                    _readingWordsPerMinute.value = updatedWpm
+                    if (throttleAutoScrollUi) {
+                        pendingAutoScrollWordsPerMinute = updatedWpm
+                    } else {
+                        pendingAutoScrollWordsPerMinute = null
+                        _readingWordsPerMinute.value = updatedWpm
+                    }
                 }
             }
+        }
+
+        if (throttleAutoScrollUi) {
+            pendingAutoScrollUiProgress = PendingAutoScrollUiProgress(
+                chapterIndex = chapterIndex,
+                charOffset = charOffset,
+                chapterProgress = chapterProgress,
+                currentPage = currentPage,
+                totalPages = totalPages,
+                progressPercent = percent,
+                snippet = snippet,
+                epoch = epoch,
+            )
+            if (now - lastAutoScrollUiEmitAt >= AUTO_SCROLL_UI_UPDATE_INTERVAL_MS) {
+                flushPendingAutoScrollUiProgress(at = now)
+            }
+        } else {
+            pendingAutoScrollWordsPerMinute?.let { wpm ->
+                pendingAutoScrollWordsPerMinute = null
+                if (wpm != _readingWordsPerMinute.value) {
+                    _readingWordsPerMinute.value = wpm
+                }
+            }
+            pendingAutoScrollUiProgress = null
+            applyProgressToUiState(
+                chapterIndex = chapterIndex,
+                charOffset = charOffset,
+                chapterProgress = chapterProgress,
+                currentPage = currentPage,
+                totalPages = totalPages,
+                progressPercent = percent,
+                snippet = snippet,
+                immediate = immediate,
+                epoch = epoch,
+            )
+            lastAutoScrollUiEmitAt = now
         }
 
         if (isEphemeralActive) return
@@ -1244,7 +1289,84 @@ class ReaderViewModel(
         }
     }
 
+    /** 顶栏/底栏/Sheet 等阻塞式 UI 可见时立即冲刷自动滚动期间缓存的 UI 进度；隐藏后恢复低频更新。 */
+    fun setReadingChromeBlocking(blocking: Boolean) {
+        if (readingChromeBlocking == blocking) return
+        readingChromeBlocking = blocking
+        if (blocking) {
+            flushPendingAutoScrollUiProgress()
+        }
+    }
+
+    /** Web 侧暂停第一时间冲刷缓存进度，避免等待下一帧 Compose 状态传播。 */
+    fun onAutoScrollPausedFromWeb(paused: Boolean) {
+        if (!paused) return
+        readingChromeBlocking = true
+        flushPendingAutoScrollUiProgress()
+    }
+
+    private fun flushPendingAutoScrollUiProgress(at: Long = clockMillis()) {
+        pendingAutoScrollWordsPerMinute?.let { wpm ->
+            pendingAutoScrollWordsPerMinute = null
+            if (wpm != _readingWordsPerMinute.value) {
+                _readingWordsPerMinute.value = wpm
+            }
+        }
+        val pending = pendingAutoScrollUiProgress ?: return
+        pendingAutoScrollUiProgress = null
+        applyProgressToUiState(
+            chapterIndex = pending.chapterIndex,
+            charOffset = pending.charOffset,
+            chapterProgress = pending.chapterProgress,
+            currentPage = pending.currentPage,
+            totalPages = pending.totalPages,
+            progressPercent = pending.progressPercent,
+            snippet = pending.snippet,
+            immediate = false,
+            epoch = pending.epoch,
+        )
+        lastAutoScrollUiEmitAt = at
+    }
+
+    private fun applyProgressToUiState(
+        chapterIndex: Int,
+        charOffset: Int,
+        chapterProgress: Float,
+        currentPage: Int,
+        totalPages: Int,
+        progressPercent: Float,
+        snippet: String,
+        immediate: Boolean,
+        epoch: Long,
+    ) {
+        _uiState.update { current ->
+            if (!isProgressEventValid(current, chapterIndex, immediate, epoch)) return@update current
+            val validChapter = current.chapters.isEmpty() || chapterIndex in current.chapters.indices
+            val updatedPhase = when (val currentPhase = current.navigationPhase) {
+                is ReaderNavigationPhase.Idle -> ReaderNavigationPhase.Idle(
+                    confirmedChapterIndex = if (validChapter) chapterIndex else currentPhase.confirmedChapterIndex
+                )
+                is ReaderNavigationPhase.Seeking -> currentPhase
+            }
+            val isIdleWithValidChapter =
+                current.navigationPhase is ReaderNavigationPhase.Idle && chapterIndex in current.chapters.indices
+            current.copy(
+                currentChapterIndex = if (isIdleWithValidChapter) chapterIndex else current.currentChapterIndex,
+                navigationPhase = updatedPhase,
+                currentProgressPercent = progressPercent,
+                currentChapterProgress = chapterProgress,
+                currentCharOffset = charOffset,
+                currentSnippet = snippet.ifBlank {
+                    if (chapterIndex == current.currentChapterIndex) current.currentSnippet else ""
+                },
+                currentPage = if (currentPage > 0) currentPage else current.currentPage,
+                totalPages = if (totalPages > 0) totalPages else current.totalPages
+            )
+        }
+    }
+
     fun flushProgress() {
+        flushPendingAutoScrollUiProgress()
         val pending = currentReadingProgress() ?: return
         saveProgressJob?.cancel()
         saveProgressJob = null
@@ -2011,6 +2133,7 @@ class ReaderViewModel(
     }
 
     override fun onCleared() {
+        flushPendingAutoScrollUiProgress()
         val wasEphemeral = isEphemeralActive
         val settledSession = if (wasEphemeral) null else settleReadingSessionOnClear()
         val pending = if (wasEphemeral) null else currentReadingProgress()

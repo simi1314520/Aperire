@@ -170,9 +170,9 @@ export class StageManager {
         this.scrollLayout.setCallbacks(callbacks);
 
         // 自动滚动按自身时间线节流驱动进度，不再由 scroll 事件逐帧触发检查。
-        setAutoScrollProgressCallback(() => {
+        setAutoScrollProgressCallback((immediate) => {
             if (this.isStageSettled() && this.hasMountedStage()) {
-                this.checkScrollState();
+                this.checkScrollState(immediate);
             }
         });
 
@@ -768,7 +768,9 @@ export class StageManager {
             (typeof targetAnchor === 'string' && targetAnchor.length > 0);
 
         engine.scrollToChapter(section, toEnd, initialProgress, initialCharOffset, targetImagePath, activeSearchAnchor, targetAnchor);
-        if (playTransition) {
+        // 自动滚动续章时不做 transform/opacity 过渡：避免新建合成层与文档滚动叠加，
+        // 新章首帧直接以不透明纸面呈现并继续匀速滚动；手动切章仍保留原过渡动画。
+        if (playTransition && !isAutoScrollArmed()) {
             animateChapterTransition(section, direction, { verticalWriting: isVerticalWriting() }).catch((animErr) => {
                 console.warn('[StageManager] chapter transition animation failed:', animErr);
             });
@@ -972,9 +974,9 @@ export class StageManager {
         }
     }
 
-    checkScrollState(): void {
+    checkScrollState(immediate?: boolean): void {
         if (!this.isStageSettled()) return;
-        this.getActiveLayoutEngine().checkScrollState(this.currentChapterIndex);
+        this.getActiveLayoutEngine().checkScrollState(this.currentChapterIndex, immediate);
     }
 
     reportProgress(
