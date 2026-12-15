@@ -648,7 +648,7 @@ fun ReaderScreen(
                             readingTimerSnapshotFlow = viewModel.readingTimerSnapshot
                         ) {
                             pageContent()
-                            if (settings.pageMode == PageMode.Scroll && settings.edgeFadeMask && !isCoverChapter) {
+                            if (settings.pageMode == PageMode.Scroll && settings.edgeFadeMask && !settings.autoScrollEnabled && !isCoverChapter) {
                                 ReaderScrollEdgeFadeMask(
                                     backgroundColor = readingColors.background,
                                     isVerticalWriting = isVerticalWriting

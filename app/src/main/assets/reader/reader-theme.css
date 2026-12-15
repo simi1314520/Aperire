@@ -614,6 +614,14 @@ body {
     height: 0 !important;
 }
 
+/* 自动滚动期间恢复不透明纸面背景：透明 WebView 逐帧滚动易残影叠字，
+   不透明背景让合成器按普通图块擦除重绘。颜色与原生背景层同源（--reader-bg）。 */
+html.mr-auto-scrolling,
+html.mr-auto-scrolling body,
+html.mr-auto-scrolling section.mr-chapter {
+    background-color: var(--reader-bg) !important;
+}
+
 /* --- Orthogonal Writing Mode Enforcement --- */
 html.writing-horizontal,
 body.writing-horizontal,

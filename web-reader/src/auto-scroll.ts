@@ -70,6 +70,9 @@ function reanchor(now: number, offset: number): void {
 
 function setEnabled(next: boolean): void {
     enabled = next;
+    // 自动滚动期间给页面加不透明背景（CSS .mr-auto-scrolling）：WebView 本身透明、
+    // 靠原生层垫底，透明图层逐帧滚动时合成器容易残影叠字，不透明后走普通图块重绘。
+    document.documentElement?.classList?.toggle('mr-auto-scrolling', next);
     Bridge.setAutoScrollProgressThrottle(next);
 }
 

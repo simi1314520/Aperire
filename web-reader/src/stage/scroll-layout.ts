@@ -30,6 +30,7 @@ import {
     type VisibleBlock
 } from '../utils';
 import { unwrapMultiImagePages } from './multi-image';
+import { isAutoScrollEnabled } from '../auto-scroll';
 
 export { mergeLineIntervals, type LineInterval } from './read-zone-dimmer';
 
@@ -245,6 +246,7 @@ export class ScrollLayout extends BaseLayoutEngine {
     private scrollRafId = 0;
     private blocksSection: HTMLElement | null = null;
     private readonly readZoneDimmer = new ReadZoneDimmer();
+    private lastAutoScrollCheckAt = 0;
 
     private readLogicalOffset(): number {
         return isVerticalWriting() ? getRtlScrollOffset() : getScrollY();
@@ -618,6 +620,15 @@ export class ScrollLayout extends BaseLayoutEngine {
     }
 
     checkScrollState(currentChapterIndex: number): void {
+        // 自动滚动逐帧触发 scroll 事件：节流到 250ms 且只用缓存 metrics，
+        // 避免每帧读 offsetHeight/scrollHeight 强制重排、与滚动抢主线程造成顿挫残影。
+        // 暂停时宿主会再触发一次检查补发最新进度，不丢。
+        const autoScrolling = isAutoScrollEnabled();
+        if (autoScrolling) {
+            const now = performance.now();
+            if (now - this.lastAutoScrollCheckAt < 250) return;
+            this.lastAutoScrollCheckAt = now;
+        }
         const currentOffset = this.readLogicalOffset();
         if (
             this.readZoneDimmer.isActive() &&
@@ -626,7 +637,7 @@ export class ScrollLayout extends BaseLayoutEngine {
         ) {
             this.clearScrollGuide();
         }
-        const { step, totalExtent } = this.getMetrics();
+        const { step, totalExtent } = autoScrolling && !this.isDirty ? this.metrics : this.getMetrics();
         const { percent, currentPage, totalPages } = computeScrollPagination(currentOffset, totalExtent, step);
         const snippet = this.resolveSnippet(this.currentSection, this.lastVisibleBlockIndex);
 
