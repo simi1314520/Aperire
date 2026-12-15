@@ -622,6 +622,12 @@ html.mr-auto-scrolling section.mr-chapter {
     background-color: var(--reader-bg) !important;
 }
 
+/* 自动滚动由 transform 推进 section（独立合成层），合成器只移动已光栅图块。 */
+html.mr-auto-scrolling section.mr-chapter {
+    will-change: transform;
+    backface-visibility: hidden;
+}
+
 /* --- Orthogonal Writing Mode Enforcement --- */
 html.writing-horizontal,
 body.writing-horizontal,
