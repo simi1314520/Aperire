@@ -16,6 +16,7 @@ import {
     type FrameHandle
 } from './utils';
 import { stageManager } from './stage';
+import { isAutoScrollEnabled } from './auto-scroll';
 import { isSelectionActive, clearSelection } from './selection';
 
 declare global {
@@ -369,6 +370,13 @@ function tryDispatchTap(clientX: number, clientY: number, dx: number, dy: number
     }
 
     if (isInteractiveElement(document.elementFromPoint(clientX, clientY))) {
+        resetDoubleTapState();
+        return true;
+    }
+
+    // 自动阅读开启期间单击由自动滚动接管（暂停/恢复），不呼出菜单、不翻页；
+    // 暂停时长按呼出菜单（见 auto-scroll.ts）。
+    if (isAutoScrollEnabled()) {
         resetDoubleTapState();
         return true;
     }

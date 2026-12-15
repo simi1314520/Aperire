@@ -30,7 +30,7 @@ import {
     type VisibleBlock
 } from '../utils';
 import { unwrapMultiImagePages } from './multi-image';
-import { isAutoScrollEnabled } from '../auto-scroll';
+import { isAutoScrollEnabled, isAutoScrollPaused } from '../auto-scroll';
 
 export { mergeLineIntervals, type LineInterval } from './read-zone-dimmer';
 
@@ -623,7 +623,7 @@ export class ScrollLayout extends BaseLayoutEngine {
         // 自动滚动逐帧触发 scroll 事件：节流到 250ms 且只用缓存 metrics，
         // 避免每帧读 offsetHeight/scrollHeight 强制重排、与滚动抢主线程造成顿挫残影。
         // 暂停时宿主会再触发一次检查补发最新进度，不丢。
-        const autoScrolling = isAutoScrollEnabled();
+        const autoScrolling = isAutoScrollEnabled() && !isAutoScrollPaused();
         if (autoScrolling) {
             const now = performance.now();
             if (now - this.lastAutoScrollCheckAt < 250) return;

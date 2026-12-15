@@ -6,18 +6,33 @@ import { readerStore } from './store';
  * 位置由锚点（时刻+偏移）按速度直接算出，不逐帧累加 dt，
  * 掉帧后下一帧自动补齐到正确位置，不会一顿一顿地追赶。
  * 章末发出 NEXT_CHAPTER，由宿主切到下一章；新章就绪（notifyChapterReady）后继续滚。
- * 手指触摸正文立即暂停并通知宿主关闭开关。
+ *
+ * 交互：自动阅读开启（armed）期间单击正文暂停、再单击恢复，宿主开关保持开启；
+ * 手指按下先冻结滚动，拖动/滑动松手后保持暂停、停在用户位置，之后单击才恢复；
+ * 暂停时长按正文呼出菜单（单击已被暂停/恢复占用）。
  *
  * 性能：scrollHeight / 行高 / scrollY 都不逐帧读——读 scrollHeight 会强制同步重排，
  * 是长章节下每帧掉帧的主因。max 与速度每秒最多刷新一次，外部跳转对齐每 300ms 查一次。
  */
 
 let enabled = false;
+let paused = false;
 let speedLinesPerMinute = 40;
 let rafId = 0;
 let awaitingChapter = false;
 let chapterStartedAt = 0;
 let touchListenerInstalled = false;
+
+// 触摸跟踪：按下冻结，松手按单击/滑动判定
+let touchStartX = 0;
+let touchStartY = 0;
+let touchStartAt = 0;
+let touchMoved = false;
+let touchActive = false;
+let longPressTimer: ReturnType<typeof setTimeout> | null = null;
+let longPressFired = false;
+
+let hintEl: HTMLElement | null = null;
 
 // 绝对时间线锚点：virtualOffset = anchorOffset + speedPx * (now - anchorTime)
 let anchorTime = 0;
@@ -34,6 +49,9 @@ const MIN_CHAPTER_RUNTIME_MS = 1500;
 const METRICS_REFRESH_MS = 1000;
 const ALIGN_CHECK_MS = 300;
 const ALIGN_JUMP_THRESHOLD_PX = 48;
+const TAP_MAX_DURATION_MS = 350;
+const TAP_MAX_MOVE_PX = 15;
+const LONG_PRESS_MENU_MS = 600;
 
 function lineHeightPx(): number {
     const typography = readerStore.getState().typography;
@@ -68,20 +86,127 @@ function reanchor(now: number, offset: number): void {
     virtualOffset = offset;
 }
 
+function updateHint(): void {
+    if (typeof document === 'undefined') return;
+    if (!enabled || !paused) {
+        hintEl?.remove();
+        hintEl = null;
+        return;
+    }
+    if (!hintEl) {
+        hintEl = document.createElement('div');
+        hintEl.textContent = '已暂停 · 点一下继续 · 长按打开菜单';
+        hintEl.style.cssText = [
+            'position:fixed',
+            'left:50%',
+            'bottom:56px',
+            'transform:translateX(-50%)',
+            'z-index:2147483647',
+            'pointer-events:none',
+            'padding:8px 16px',
+            'border-radius:999px',
+            'background:rgba(0,0,0,0.55)',
+            'color:#fff',
+            'font-size:14px',
+            'line-height:1.4',
+            'white-space:nowrap'
+        ].join(';');
+        document.body?.appendChild(hintEl);
+    }
+}
+
+function setPaused(next: boolean): void {
+    paused = next;
+    updateHint();
+    if (paused) {
+        stopRaf();
+    }
+}
+
 function setEnabled(next: boolean): void {
     enabled = next;
+    if (!next) {
+        paused = false;
+        updateHint();
+    }
     // 自动滚动期间给页面加不透明背景（CSS .mr-auto-scrolling）：WebView 本身透明、
     // 靠原生层垫底，透明图层逐帧滚动时合成器容易残影叠字，不透明后走普通图块重绘。
     document.documentElement?.classList?.toggle('mr-auto-scrolling', next);
     Bridge.setAutoScrollProgressThrottle(next);
 }
 
-function onTouchStart(): void {
-    if (!enabled) return;
-    setEnabled(false);
-    awaitingChapter = false;
+function clearLongPress(): void {
+    if (longPressTimer !== null) {
+        clearTimeout(longPressTimer);
+        longPressTimer = null;
+    }
+}
+
+function onTouchStart(e: TouchEvent): void {
+    if (!enabled || e.touches.length !== 1) return;
+    const touch = e.touches[0];
+    touchActive = true;
+    touchMoved = false;
+    longPressFired = false;
+    touchStartX = touch.clientX;
+    touchStartY = touch.clientY;
+    touchStartAt = performance.now();
+    // 按下先冻结，避免自动滚动和手指拖动互相抢位置。
     stopRaf();
-    Bridge.onAutoScrollPaused();
+    clearLongPress();
+    if (paused) {
+        longPressTimer = setTimeout(() => {
+            longPressTimer = null;
+            if (!touchActive || touchMoved || !enabled || !paused) return;
+            longPressFired = true;
+            Bridge.onTapCenter();
+        }, LONG_PRESS_MENU_MS);
+    }
+}
+
+function onTouchMove(e: TouchEvent): void {
+    if (!enabled || !touchActive || e.touches.length !== 1) return;
+    const touch = e.touches[0];
+    if (
+        Math.abs(touch.clientX - touchStartX) >= TAP_MAX_MOVE_PX ||
+        Math.abs(touch.clientY - touchStartY) >= TAP_MAX_MOVE_PX
+    ) {
+        touchMoved = true;
+        clearLongPress();
+    }
+}
+
+function onTouchEnd(e: TouchEvent): void {
+    if (!enabled || !touchActive) return;
+    touchActive = false;
+    clearLongPress();
+    if (longPressFired) {
+        // 已呼出菜单，保持暂停，松手不切换。
+        longPressFired = false;
+        return;
+    }
+    const duration = performance.now() - touchStartAt;
+    const isTap = !touchMoved && duration < TAP_MAX_DURATION_MS && e.changedTouches.length === 1;
+    if (isTap) {
+        // 单击切换暂停/恢复；恢复时从当前停留位置继续。
+        setPaused(!paused);
+        if (!paused) start();
+    } else {
+        // 拖动/滑动/长按松手：保持暂停，停在用户位置，之后单击才恢复。
+        setPaused(true);
+    }
+}
+
+function onTouchCancel(): void {
+    if (!enabled || !touchActive) return;
+    touchActive = false;
+    clearLongPress();
+    setPaused(true);
+}
+
+function onWheel(): void {
+    if (!enabled) return;
+    setPaused(true);
 }
 
 function onResize(): void {
@@ -92,13 +217,16 @@ function ensureListeners(): void {
     if (touchListenerInstalled || typeof window === 'undefined') return;
     touchListenerInstalled = true;
     window.addEventListener('touchstart', onTouchStart, { passive: true });
-    window.addEventListener('wheel', onTouchStart, { passive: true });
+    window.addEventListener('touchmove', onTouchMove, { passive: true });
+    window.addEventListener('touchend', onTouchEnd, { passive: true });
+    window.addEventListener('touchcancel', onTouchCancel, { passive: true });
+    window.addEventListener('wheel', onWheel, { passive: true });
     window.addEventListener('resize', onResize, { passive: true });
 }
 
 function tick(timestamp: number): void {
     rafId = 0;
-    if (!enabled || awaitingChapter) return;
+    if (!enabled || paused || touchActive || awaitingChapter) return;
     if (!isScrollModeActive()) {
         // 宿主切回分页模式时静默停下，开关状态由宿主决定。
         return;
@@ -140,7 +268,7 @@ function tick(timestamp: number): void {
 
 function start(): void {
     ensureListeners();
-    if (rafId || awaitingChapter) return;
+    if (rafId || awaitingChapter || paused || touchActive) return;
     const now = performance.now();
     refreshMetrics(now);
     reanchor(now, window.scrollY || 0);
@@ -150,6 +278,7 @@ function start(): void {
 }
 
 export function setAutoScroll(nextEnabled: boolean, nextSpeedLinesPerMinute: number): void {
+    ensureListeners();
     if (Number.isFinite(nextSpeedLinesPerMinute) && nextSpeedLinesPerMinute > 0) {
         const clamped = Math.min(300, Math.max(5, nextSpeedLinesPerMinute));
         if (clamped !== speedLinesPerMinute) {
@@ -164,11 +293,13 @@ export function setAutoScroll(nextEnabled: boolean, nextSpeedLinesPerMinute: num
         }
     }
     if (nextEnabled === enabled) {
-        if (enabled && !rafId && !awaitingChapter) start();
+        if (enabled && !paused && !rafId && !awaitingChapter) start();
         return;
     }
     setEnabled(nextEnabled);
     if (enabled) {
+        paused = false;
+        updateHint();
         start();
     } else {
         awaitingChapter = false;
@@ -178,7 +309,7 @@ export function setAutoScroll(nextEnabled: boolean, nextSpeedLinesPerMinute: num
 
 /** 新章挂载就绪后由 StageManager 调用：若正等着续滚，从章首继续。 */
 export function notifyAutoScrollChapterReady(): void {
-    if (!enabled) return;
+    if (!enabled || paused) return;
     if (awaitingChapter) {
         awaitingChapter = false;
         const now = performance.now();
@@ -192,6 +323,11 @@ export function notifyAutoScrollChapterReady(): void {
     }
 }
 
+/** 自动阅读是否开启（包含暂停状态）；开启期间单击由自动滚动接管，不呼出菜单/翻页。 */
 export function isAutoScrollEnabled(): boolean {
     return enabled;
+}
+
+export function isAutoScrollPaused(): boolean {
+    return enabled && paused;
 }
