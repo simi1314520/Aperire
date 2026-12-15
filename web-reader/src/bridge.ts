@@ -246,6 +246,28 @@ function getBridge(): NativeBridge | null {
 let progressRafHandle: FrameHandle | null = null;
 let pendingProgressPayload: ReaderOutboundEventMap['PROGRESS_CHANGED'] | null = null;
 let lastDispatchedProgress: ReaderOutboundEventMap['PROGRESS_CHANGED'] | null = null;
+// 自动滚动期间进度回传节流：逐帧回传会让宿主每帧重组状态栏并写库，
+// 与 WebView 滚动抢主线程，是自动滚动发顿的来源之一。节流后只保留最新一份。
+let autoScrollProgressThrottle = false;
+let lastProgressDispatchAt = 0;
+let progressThrottleTimer: ReturnType<typeof setTimeout> | null = null;
+const AUTO_SCROLL_PROGRESS_INTERVAL_MS = 250;
+
+function flushPendingProgress(): void {
+    if (progressThrottleTimer !== null) {
+        clearTimeout(progressThrottleTimer);
+        progressThrottleTimer = null;
+    }
+    if (pendingProgressPayload && !isSameProgressPayload(lastDispatchedProgress, pendingProgressPayload)) {
+        const toSend = pendingProgressPayload;
+        pendingProgressPayload = null;
+        lastDispatchedProgress = toSend;
+        lastProgressDispatchAt = performance.now();
+        Bridge.sendEvent('PROGRESS_CHANGED', toSend);
+    } else {
+        pendingProgressPayload = null;
+    }
+}
 
 function isSameProgressPayload(
     a: ReaderOutboundEventMap['PROGRESS_CHANGED'] | null,
@@ -348,6 +370,14 @@ export const Bridge = {
         this.sendEvent('AUTO_SCROLL_PAUSED');
     },
 
+    /** 自动滚动开关变化时调用：开启期间进度回传节流到 250ms 一次，关闭时立即补发最新进度。 */
+    setAutoScrollProgressThrottle(active: boolean): void {
+        autoScrollProgressThrottle = active;
+        if (!active) {
+            flushPendingProgress();
+        }
+    },
+
     onProgressUpdate(
         percent: number,
         blockIndex: number = 0,
@@ -382,8 +412,13 @@ export const Bridge = {
                 cancelFrame(progressRafHandle);
                 progressRafHandle = null;
             }
+            if (progressThrottleTimer !== null) {
+                clearTimeout(progressThrottleTimer);
+                progressThrottleTimer = null;
+            }
             pendingProgressPayload = null;
             lastDispatchedProgress = payload;
+            lastProgressDispatchAt = performance.now();
             this.sendEvent('PROGRESS_CHANGED', payload);
             return;
         }
@@ -394,6 +429,16 @@ export const Bridge = {
 
         pendingProgressPayload = payload;
 
+        if (autoScrollProgressThrottle) {
+            const wait = AUTO_SCROLL_PROGRESS_INTERVAL_MS - (performance.now() - lastProgressDispatchAt);
+            if (wait <= 0) {
+                flushPendingProgress();
+            } else if (progressThrottleTimer === null) {
+                progressThrottleTimer = setTimeout(flushPendingProgress, wait);
+            }
+            return;
+        }
+
         if (progressRafHandle === null) {
             progressRafHandle = scheduleFrame(() => {
                 progressRafHandle = null;
@@ -402,6 +447,7 @@ export const Bridge = {
                         const toSend = pendingProgressPayload;
                         pendingProgressPayload = null;
                         lastDispatchedProgress = toSend;
+                        lastProgressDispatchAt = performance.now();
                         this.sendEvent('PROGRESS_CHANGED', toSend);
                     } else {
                         pendingProgressPayload = null;

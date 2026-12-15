@@ -2,21 +2,38 @@ import { Bridge } from './bridge';
 import { readerStore } from './store';
 
 /**
- * 自动滚动阅读：requestAnimationFrame 帧同步、亚像素累积连续推进。
+ * 自动滚动阅读：requestAnimationFrame 帧同步、绝对时间线推进。
+ * 位置由锚点（时刻+偏移）按速度直接算出，不逐帧累加 dt，
+ * 掉帧后下一帧自动补齐到正确位置，不会一顿一顿地追赶。
  * 章末发出 NEXT_CHAPTER，由宿主切到下一章；新章就绪（notifyChapterReady）后继续滚。
  * 手指触摸正文立即暂停并通知宿主关闭开关。
+ *
+ * 性能：scrollHeight / 行高 / scrollY 都不逐帧读——读 scrollHeight 会强制同步重排，
+ * 是长章节下每帧掉帧的主因。max 与速度每秒最多刷新一次，外部跳转对齐每 300ms 查一次。
  */
 
 let enabled = false;
 let speedLinesPerMinute = 40;
 let rafId = 0;
-let lastTimestamp = 0;
-let virtualOffset = 0;
 let awaitingChapter = false;
 let chapterStartedAt = 0;
 let touchListenerInstalled = false;
 
+// 绝对时间线锚点：virtualOffset = anchorOffset + speedPx * (now - anchorTime)
+let anchorTime = 0;
+let anchorOffset = 0;
+let virtualOffset = 0;
+
+// 缓存的布局读数，避免逐帧强制重排
+let cachedMaxOffset = 0;
+let cachedSpeedPxPerSecond = 0;
+let metricsCachedAt = 0;
+let lastAlignCheckAt = 0;
+
 const MIN_CHAPTER_RUNTIME_MS = 1500;
+const METRICS_REFRESH_MS = 1000;
+const ALIGN_CHECK_MS = 300;
+const ALIGN_JUMP_THRESHOLD_PX = 48;
 
 function lineHeightPx(): number {
     const typography = readerStore.getState().typography;
@@ -24,14 +41,12 @@ function lineHeightPx(): number {
     return Number.isFinite(px) && px > 0 ? px : 28;
 }
 
-function speedPxPerSecond(): number {
-    return (speedLinesPerMinute * lineHeightPx()) / 60;
-}
-
-function maxScrollOffset(): number {
+function refreshMetrics(now: number): void {
     const doc = document.documentElement;
     const total = Math.max(doc?.scrollHeight || 0, document.body?.scrollHeight || 0);
-    return Math.max(0, total - window.innerHeight);
+    cachedMaxOffset = Math.max(0, total - window.innerHeight);
+    cachedSpeedPxPerSecond = (speedLinesPerMinute * lineHeightPx()) / 60;
+    metricsCachedAt = now;
 }
 
 function isScrollModeActive(): boolean {
@@ -44,22 +59,38 @@ function stopRaf(): void {
         cancelAnimationFrame(rafId);
         rafId = 0;
     }
-    lastTimestamp = 0;
+}
+
+/** 以当前虚拟位置为新锚点（速度变化/外部跳转/新章时调用）。 */
+function reanchor(now: number, offset: number): void {
+    anchorTime = now;
+    anchorOffset = offset;
+    virtualOffset = offset;
+}
+
+function setEnabled(next: boolean): void {
+    enabled = next;
+    Bridge.setAutoScrollProgressThrottle(next);
 }
 
 function onTouchStart(): void {
     if (!enabled) return;
-    enabled = false;
+    setEnabled(false);
     awaitingChapter = false;
     stopRaf();
     Bridge.onAutoScrollPaused();
 }
 
-function ensureTouchListener(): void {
+function onResize(): void {
+    metricsCachedAt = 0;
+}
+
+function ensureListeners(): void {
     if (touchListenerInstalled || typeof window === 'undefined') return;
     touchListenerInstalled = true;
     window.addEventListener('touchstart', onTouchStart, { passive: true });
     window.addEventListener('wheel', onTouchStart, { passive: true });
+    window.addEventListener('resize', onResize, { passive: true });
 }
 
 function tick(timestamp: number): void {
@@ -69,22 +100,30 @@ function tick(timestamp: number): void {
         // 宿主切回分页模式时静默停下，开关状态由宿主决定。
         return;
     }
-    const dt = lastTimestamp > 0
-        ? Math.min(0.064, Math.max(0, (timestamp - lastTimestamp) / 1000))
-        : 0;
-    lastTimestamp = timestamp;
-
-    const actual = window.scrollY || 0;
-    if (Math.abs(actual - virtualOffset) > 2) {
-        // 外部跳转/定位后重新对齐，避免把页面拽回去。
-        virtualOffset = actual;
+    if (timestamp - metricsCachedAt >= METRICS_REFRESH_MS) {
+        // 刷新速度前先把锚点推进到当前时刻，避免字号变化引起位置跳变。
+        const before = anchorOffset + (cachedSpeedPxPerSecond * (timestamp - anchorTime)) / 1000;
+        refreshMetrics(timestamp);
+        reanchor(timestamp, Math.min(cachedMaxOffset, Math.max(0, before)));
     }
 
-    const max = maxScrollOffset();
-    virtualOffset = Math.min(max, virtualOffset + speedPxPerSecond() * dt);
+    if (timestamp - lastAlignCheckAt >= ALIGN_CHECK_MS) {
+        lastAlignCheckAt = timestamp;
+        const actual = window.scrollY || 0;
+        const expected = anchorOffset + (cachedSpeedPxPerSecond * (timestamp - anchorTime)) / 1000;
+        if (Math.abs(actual - expected) > ALIGN_JUMP_THRESHOLD_PX) {
+            // 外部跳转/定位后重新对齐，避免把页面拽回去。
+            reanchor(timestamp, actual);
+        }
+    }
+
+    virtualOffset = Math.min(
+        cachedMaxOffset,
+        anchorOffset + (cachedSpeedPxPerSecond * (timestamp - anchorTime)) / 1000
+    );
     window.scrollTo(0, virtualOffset);
 
-    if (virtualOffset >= max - 0.5) {
+    if (virtualOffset >= cachedMaxOffset - 0.5) {
         const runtime = performance.now() - chapterStartedAt;
         if (runtime >= MIN_CHAPTER_RUNTIME_MS) {
             awaitingChapter = true;
@@ -97,23 +136,35 @@ function tick(timestamp: number): void {
 }
 
 function start(): void {
-    ensureTouchListener();
+    ensureListeners();
     if (rafId || awaitingChapter) return;
-    virtualOffset = window.scrollY || 0;
-    chapterStartedAt = performance.now();
-    lastTimestamp = 0;
+    const now = performance.now();
+    refreshMetrics(now);
+    reanchor(now, window.scrollY || 0);
+    chapterStartedAt = now;
+    lastAlignCheckAt = now;
     rafId = requestAnimationFrame(tick);
 }
 
 export function setAutoScroll(nextEnabled: boolean, nextSpeedLinesPerMinute: number): void {
     if (Number.isFinite(nextSpeedLinesPerMinute) && nextSpeedLinesPerMinute > 0) {
-        speedLinesPerMinute = Math.min(300, Math.max(5, nextSpeedLinesPerMinute));
+        const clamped = Math.min(300, Math.max(5, nextSpeedLinesPerMinute));
+        if (clamped !== speedLinesPerMinute) {
+            speedLinesPerMinute = clamped;
+            if (enabled && rafId) {
+                // 速度变化时以当前位置重新锚定，新速度立即生效且不跳位。
+                const now = performance.now();
+                const current = anchorOffset + (cachedSpeedPxPerSecond * (now - anchorTime)) / 1000;
+                refreshMetrics(now);
+                reanchor(now, Math.min(cachedMaxOffset, Math.max(0, current)));
+            }
+        }
     }
     if (nextEnabled === enabled) {
         if (enabled && !rafId && !awaitingChapter) start();
         return;
     }
-    enabled = nextEnabled;
+    setEnabled(nextEnabled);
     if (enabled) {
         start();
     } else {
@@ -127,9 +178,11 @@ export function notifyAutoScrollChapterReady(): void {
     if (!enabled) return;
     if (awaitingChapter) {
         awaitingChapter = false;
-        virtualOffset = window.scrollY || 0;
-        chapterStartedAt = performance.now();
-        lastTimestamp = 0;
+        const now = performance.now();
+        refreshMetrics(now);
+        reanchor(now, window.scrollY || 0);
+        chapterStartedAt = now;
+        lastAlignCheckAt = now;
         if (!rafId) rafId = requestAnimationFrame(tick);
     } else if (!rafId) {
         start();
