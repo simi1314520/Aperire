@@ -410,20 +410,6 @@ fun ReaderWebCanvas(
         }
     }
 
-    LaunchedEffect(assetProvider, warmupChapter.index, isBookPainted) {
-        if (isBookPainted) {
-            assetProvider.preloadWindowAsync(scope = this, centerChapterIndex = warmupChapter.index)
-        }
-    }
-
-    LaunchedEffect(assetProvider) {
-        assetProvider.harvestBookIllustrationsAsync(
-            scope = this,
-            initialCenterChapterIndex = warmupChapter.index,
-            onHarvestComplete = { latestStateRef.value.onChaptersHarvested?.invoke(it) },
-        )
-    }
-
     ReaderVolumeKeyEffect(
         enabled = settings.volumeKeyTurn && !showControls && !isCover,
         reverse = settings.reverseVolumeKeys,
@@ -441,6 +427,24 @@ fun ReaderWebCanvas(
         settings.pageMode == PageMode.Scroll &&
         !showControls && !isCover && !state.isTtsPlaying &&
         enginePhase is WebEnginePhase.Ready && !isSelectionActive
+    val latestAutoScrollActiveRef = rememberUpdatedState(autoScrollActive)
+
+    // 自动滚动期间取消宿主侧邻章预取，恢复/暂停后再继续预取（LaunchedEffect 取消会终止 IO 协程）。
+    LaunchedEffect(assetProvider, warmupChapter.index, isBookPainted, autoScrollActive) {
+        if (isBookPainted && !autoScrollActive) {
+            assetProvider.preloadWindowAsync(scope = this, centerChapterIndex = warmupChapter.index)
+        }
+    }
+
+    LaunchedEffect(assetProvider) {
+        assetProvider.harvestBookIllustrationsAsync(
+            scope = this,
+            initialCenterChapterIndex = warmupChapter.index,
+            isSuspended = { latestAutoScrollActiveRef.value },
+            onHarvestComplete = { latestStateRef.value.onChaptersHarvested?.invoke(it) },
+        )
+    }
+
     LaunchedEffect(controller, autoScrollActive, settings.autoScrollSpeedLinesPerMinute) {
         controller.setAutoScroll(
             enabled = autoScrollActive,
@@ -468,6 +472,8 @@ fun ReaderWebCanvas(
     val isScrollMode = settings.pageMode == PageMode.Scroll
     val isPageTurnAnimating = pageTurnController.activeTransition != null
     val readerFrameRateMode = when {
+        // 自动滚动期间向系统请求高刷新率档位，让 rAF 时间线与屏幕 vsync 对齐、单帧步长更小。
+        autoScrollActive && !isPowerSaveMode -> ReaderFrameRateMode.High
         isScrollMode -> ReaderFrameRateMode.Default
         isPageTurnAnimating || isPullOverlayActive || showControls || isCoverOverlayActive ->
             if (isPowerSaveMode) ReaderFrameRateMode.Normal else ReaderFrameRateMode.High

@@ -30,7 +30,11 @@ import {
     type VisibleBlock
 } from '../utils';
 import { unwrapMultiImagePages } from './multi-image';
-import { isAutoScrollEnabled, isAutoScrollPaused } from '../auto-scroll';
+import {
+    getAutoScrollOffset,
+    isAutoScrollDriving,
+    notifyAutoScrollExternalScroll
+} from '../auto-scroll';
 
 export { mergeLineIntervals, type LineInterval } from './read-zone-dimmer';
 
@@ -246,7 +250,6 @@ export class ScrollLayout extends BaseLayoutEngine {
     private scrollRafId = 0;
     private blocksSection: HTMLElement | null = null;
     private readonly readZoneDimmer = new ReadZoneDimmer();
-    private lastAutoScrollCheckAt = 0;
 
     private readLogicalOffset(): number {
         if (isVerticalWriting()) return getRtlScrollOffset();
@@ -259,6 +262,9 @@ export class ScrollLayout extends BaseLayoutEngine {
         } else {
             window.scrollTo({ top: offset, behavior: 'instant' });
         }
+        // 目录/进度条/边缘窥视/字体重锚定等外部跳转：显式同步自动滚动锚点，
+        // 替代滚动期间定时轮询 window.scrollY（会强制样式/布局更新）。
+        notifyAutoScrollExternalScroll();
     }
 
     private scrollToLogicalOffsetFrame(offset: number): void {
@@ -621,14 +627,22 @@ export class ScrollLayout extends BaseLayoutEngine {
     }
 
     checkScrollState(currentChapterIndex: number): void {
-        // 自动滚动逐帧触发 scroll 事件：节流到 250ms 且只用缓存 metrics，
-        // 避免每帧读 offsetHeight/scrollHeight 强制重排、与滚动抢主线程造成顿挫残影。
-        // 暂停时宿主会再触发一次检查补发最新进度，不丢。
-        const autoScrolling = isAutoScrollEnabled() && !isAutoScrollPaused();
-        if (autoScrolling) {
-            const now = performance.now();
-            if (now - this.lastAutoScrollCheckAt < 250) return;
-            this.lastAutoScrollCheckAt = now;
+        if (isAutoScrollDriving()) {
+            // 自动滚动中由 auto-scroll 按 1Hz 驱动本函数：直接使用时间线偏移与缓存 metrics，
+            // 不读 scrollY / offsetHeight / scrollHeight，避免任何布局读写打断滚动。
+            const currentOffset = getAutoScrollOffset();
+            const { step, totalExtent } = !this.isDirty ? this.metrics : this.getMetrics();
+            const { percent, currentPage, totalPages } = computeScrollPagination(currentOffset, totalExtent, step);
+            const snippet = this.resolveSnippet(this.currentSection, this.lastVisibleBlockIndex);
+            this.callbacks?.onProgress({
+                percent,
+                blockIndex: this.lastVisibleBlockIndex,
+                chapterIndex: currentChapterIndex,
+                currentPage,
+                totalPages,
+                ...(snippet ? { snippet } : {})
+            });
+            return;
         }
         const currentOffset = this.readLogicalOffset();
         if (
@@ -638,7 +652,7 @@ export class ScrollLayout extends BaseLayoutEngine {
         ) {
             this.clearScrollGuide();
         }
-        const { step, totalExtent } = autoScrolling && !this.isDirty ? this.metrics : this.getMetrics();
+        const { step, totalExtent } = this.getMetrics();
         const { percent, currentPage, totalPages } = computeScrollPagination(currentOffset, totalExtent, step);
         const snippet = this.resolveSnippet(this.currentSection, this.lastVisibleBlockIndex);
 

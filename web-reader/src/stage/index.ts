@@ -6,7 +6,14 @@ import { ScrollLayout } from './scroll-layout';
 import { ChapterCache, parseChapterSection } from './cache';
 import { annotateSectionIfEnabled } from './blank-lines';
 import { Bridge } from '../bridge';
-import { notifyAutoScrollChapterReady } from '../auto-scroll';
+import {
+    invalidateAutoScrollMetrics,
+    isAutoScrollArmed,
+    isAutoScrollDriving,
+    notifyAutoScrollChapterReady,
+    setAutoScrollProgressCallback,
+    subscribeAutoScrollActivity
+} from '../auto-scroll';
 import { readerStore, getMetadata, isPaged, isVerticalWriting, isRtlProgression, getScrollStepFraction, isScrollGuideLineEnabled, usesNativePageTurnAnimation } from '../store';
 import { subscribeViewportResize, upsertHeadStyle } from '../theme';
 import {
@@ -109,6 +116,7 @@ export class StageManager {
 
     private lastExternalCssKey = '';
     private lastInlineCss = '';
+    private lastReportedPercent = 0;
     private searchHighlightTarget: SearchHighlightTarget | null = null;
     private activeSearchAnchor: SearchMatchAnchor | null = null;
     private ttsHighlightTarget: TtsHighlightTarget | null = null;
@@ -131,10 +139,12 @@ export class StageManager {
         const callbacks = {
             onProgress: (info: ScrollProgressInfo, immediate?: boolean) => {
                 if (!this.isStageSettled()) return;
+                this.lastReportedPercent = info.percent;
                 const nearEnd = info.percent >= 0.72 ||
                     (typeof info.totalPages === 'number' && info.totalPages > 0 &&
                         typeof info.currentPage === 'number' && info.currentPage >= info.totalPages - 1);
-                if (nearEnd && info.chapterIndex >= 0) {
+                // 自动滚动中不触发下一章加载/预解析，暂停或关闭后再补上。
+                if (nearEnd && info.chapterIndex >= 0 && !isAutoScrollArmed()) {
                     this.cache.schedulePrepareNextChapter(info.chapterIndex + 1);
                 }
                 Bridge.onProgressUpdate(
@@ -158,6 +168,27 @@ export class StageManager {
         };
         this.pagedLayout.setCallbacks(callbacks);
         this.scrollLayout.setCallbacks(callbacks);
+
+        // 自动滚动按自身时间线节流驱动进度，不再由 scroll 事件逐帧触发检查。
+        setAutoScrollProgressCallback(() => {
+            if (this.isStageSettled() && this.hasMountedStage()) {
+                this.checkScrollState();
+            }
+        });
+
+        // 自动滚动期间取消邻章预取/预解析；暂停或关闭后恢复当前章的邻章预取。
+        subscribeAutoScrollActivity((armed) => {
+            if (armed) {
+                this.cache.cancelPendingWork();
+                return;
+            }
+            if (!this.hasMountedStage()) return;
+            const idx = this.getCurrentChapterIndex();
+            this.cache.scheduleWindowPreload(idx);
+            if (this.lastReportedPercent >= 0.72) {
+                this.cache.schedulePrepareNextChapter(idx + 1);
+            }
+        });
     }
 
     isStageSettled(): boolean {
@@ -359,6 +390,9 @@ export class StageManager {
     };
 
     private onScrollPassive = (): void => {
+        // 自动滚动由 auto-scroll 的 rAF 直接推进并按 1Hz 驱动进度；
+        // 这里不再为每个程序化 scroll 事件排一次额外 rAF 和布局检查。
+        if (isAutoScrollDriving()) return;
         if (!this.isStageSettled() || this.scrollRafHandle || this.silentPeekActive) return;
         const epoch = this.stageEpoch;
         this.scrollRafHandle = scheduleFrame(() => {
@@ -378,6 +412,7 @@ export class StageManager {
             this.pagedLayout.markDirty();
             this.scrollLayout.markDirty();
             this.getActiveLayoutEngine().updateMetrics();
+            invalidateAutoScrollMetrics();
             this.checkScrollState();
         });
     };
@@ -717,6 +752,7 @@ export class StageManager {
         };
         engine.mount(entry);
         this.currentChapterIndex = chapterIndex;
+        this.lastReportedPercent = 0;
         this.markStageMounted(epoch);
 
         if (updateHistory && typeof window !== 'undefined' && window.history?.replaceState && url) {
@@ -1109,6 +1145,7 @@ export class StageManager {
         }
         this.phase = { kind: 'uninitialized' };
         this.currentChapterIndex = -1;
+        this.lastReportedPercent = 0;
         this.lastAckRequestId = 0;
         this.activeRequestId = 0;
         this.userInteractionEpoch = 0;

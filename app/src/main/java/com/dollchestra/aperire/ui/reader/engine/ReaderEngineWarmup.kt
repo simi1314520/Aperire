@@ -828,6 +828,9 @@ object ReaderEngineWarmup {
             loadWithOverviewMode = false
             cacheMode = WebSettings.LOAD_DEFAULT
             textZoom = 100
+            // 逐帧连续滚动时预栅格化视口外一屏内容，减少新图块进入视口时的栅格化卡顿。
+            // 只影响内容预栅格，不改变宿主不透明背景与合成策略。
+            offscreenPreRaster = true
         }
         addJavascriptInterface(bridgeRouter, "ReaderBridge")
     }

@@ -174,6 +174,7 @@ class BookAssetProvider(
         scope: CoroutineScope,
         initialCenterChapterIndex: Int = 0,
         initialDelayMs: Long = DEFAULT_HARVEST_START_DELAY_MS,
+        isSuspended: () -> Boolean = { false },
         onHarvestComplete: ((illustrations: List<BookIllustration>) -> Unit)? = null
     ): Job {
         return scope.launch(Dispatchers.IO) {
@@ -188,7 +189,7 @@ class BookAssetProvider(
             val orderedIndices = chapters.indices.sortedBy { abs(it - initialCenterChapterIndex) }
             val chapterIllustrations = Array<List<BookIllustration>>(chapters.size) { emptyList() }
             for (idx in orderedIndices) {
-                if (!awaitHarvestSlot(archive)) return@launch
+                if (!awaitHarvestSlot(archive, isSuspended)) return@launch
                 chapterIllustrations[idx] = harvestChapterSafe(archive, chapters[idx], idx)
             }
 
@@ -210,11 +211,20 @@ class BookAssetProvider(
         BookFormat.isArchiveFormat(book.format) &&
         book.illustrationsJson == null
 
-    private suspend fun awaitHarvestSlot(archive: BookArchive): Boolean {
-        while (archive.hasPendingForegroundRead() && !isClosed.get()) {
+    private suspend fun awaitHarvestSlot(
+        archive: BookArchive,
+        isSuspended: () -> Boolean,
+    ): Boolean {
+        while (!isClosed.get()) {
+            // 自动滚动期间整本插图收割会让 IO/CPU 与逐帧渲染抢资源，先挂起，暂停或关闭后继续。
+            if (isSuspended()) {
+                delay(HARVEST_SUSPENDED_POLL_MS)
+                continue
+            }
+            if (!archive.hasPendingForegroundRead()) return true
             delay(FOREGROUND_YIELD_HARVEST_MS)
         }
-        return !isClosed.get()
+        return false
     }
 
     private fun harvestChapterSafe(
@@ -533,6 +543,7 @@ class BookAssetProvider(
         private const val DEFAULT_HARVEST_START_DELAY_MS = 1_500L
         private const val FOREGROUND_YIELD_WINDOW_MS = 16L
         private const val FOREGROUND_YIELD_HARVEST_MS = 25L
+        private const val HARVEST_SUSPENDED_POLL_MS = 120L
         private val ACCEPT_RANGES_HEADER = mapOf("Accept-Ranges" to "bytes")
         private val SVG_SANDBOX_CSP_HEADER = mapOf("Content-Security-Policy" to "default-src 'none'; style-src 'unsafe-inline'")
 

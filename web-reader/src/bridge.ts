@@ -247,12 +247,14 @@ function getBridge(): NativeBridge | null {
 let progressRafHandle: FrameHandle | null = null;
 let pendingProgressPayload: ReaderOutboundEventMap['PROGRESS_CHANGED'] | null = null;
 let lastDispatchedProgress: ReaderOutboundEventMap['PROGRESS_CHANGED'] | null = null;
-// 自动滚动期间进度回传节流：逐帧回传会让宿主每帧重组状态栏并写库，
-// 与 WebView 滚动抢主线程，是自动滚动发顿的来源之一。节流后只保留最新一份。
+// 自动滚动期间进度回传节流：逐帧/高频回传会让宿主反复重组状态栏、页码并写库，
+// 与 WebView 滚动抢主线程，是自动滚动发顿的来源之一。这里降到 1Hz 且只保留最新一份；
+// 暂停/关闭自动滚动时立即补发。
 let autoScrollProgressThrottle = false;
 let lastProgressDispatchAt = 0;
 let progressThrottleTimer: ReturnType<typeof setTimeout> | null = null;
-const AUTO_SCROLL_PROGRESS_INTERVAL_MS = 250;
+// 源侧时间线约每 1000ms 驱动一次进度，这里略小于 1s，避免同频抖动退化成额外定时器。
+const AUTO_SCROLL_PROGRESS_INTERVAL_MS = 900;
 
 function flushPendingProgress(): void {
     if (progressThrottleTimer !== null) {
@@ -376,7 +378,7 @@ export const Bridge = {
         this.sendEvent('AUTO_SCROLL_PAUSE_STATE', { paused });
     },
 
-    /** 自动滚动开关变化时调用：开启期间进度回传节流到 250ms 一次，关闭时立即补发最新进度。 */
+    /** 自动滚动开关变化时调用：开启期间进度回传节流到约 1s 一次，关闭时立即补发最新进度。 */
     setAutoScrollProgressThrottle(active: boolean): void {
         autoScrollProgressThrottle = active;
         if (!active) {

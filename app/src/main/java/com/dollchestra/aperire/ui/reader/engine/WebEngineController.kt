@@ -643,8 +643,11 @@ class WebEngineController : ReaderEngineHandle {
                 dispatchNavigationAck(event.requestId, event.chapterIndex, event.success, event.error)
             }
             is ReaderOutboundEvent.ProgressChanged -> {
-                (_phase.value as? WebEnginePhase.Ready)?.let {
-                    _phase.value = it.copy(activeChapterIndex = event.chapterIndex)
+                // 滚动进度高频回调：章节号未变化时不复制/不重发 StateFlow，
+                // 避免带动宿主 WebView 子树无意义重组。
+                val ready = _phase.value as? WebEnginePhase.Ready
+                if (ready != null && ready.activeChapterIndex != event.chapterIndex) {
+                    _phase.value = ready.copy(activeChapterIndex = event.chapterIndex)
                 }
                 transport?.updateBoundaryState(
                     isAtFirstPage = event.currentPage <= 1,

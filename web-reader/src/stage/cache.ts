@@ -1,6 +1,7 @@
 import type { ChapterBundlePayload } from '../types';
 import { getMetadata, readerStore } from '../store';
 import { annotateSectionIfEnabled } from './blank-lines';
+import { isAutoScrollArmed } from '../auto-scroll';
 
 const IMG_SRC_GLOBAL_REGEX = /<img\b[^>]*?\bsrc=["']([^"']+)["']/gi;
 const DEFAULT_MAX_CACHED_CHAPTERS = 10;
@@ -177,6 +178,9 @@ export class ChapterCache {
         this.lastAnchorIndex = centerIndex;
         this.evictFarthestIfNeeded(centerIndex);
         this.cancelScheduledPreload();
+        // 自动滚动期间不做邻章加载/资源预热：fetch + JSON.parse + image decode 会与
+        // 逐帧滚动抢主线程/CPU/GPU。等暂停或关闭自动滚动后由 Stage 重新调度。
+        if (isAutoScrollArmed()) return;
 
         const meta = getMetadata();
         const total = meta.totalChapters;
@@ -247,6 +251,8 @@ export class ChapterCache {
         if (this.preparedSections.has(chapterIndex)) return;
         const meta = getMetadata();
         if (chapterIndex < meta.minChapterIndex || chapterIndex >= meta.totalChapters) return;
+        // 自动滚动期间不预解析下一章 DOM（innerHTML/template 解析与注释是明显的主线程卡顿源）。
+        if (isAutoScrollArmed()) return;
 
         cancelIdleTask(this.pendingPrepareHandle);
         const generation = this.preloadGeneration;

@@ -2,6 +2,9 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, spyOn
 import {
     setAutoScroll,
     notifyAutoScrollChapterReady,
+    notifyAutoScrollExternalScroll,
+    setAutoScrollProgressCallback,
+    subscribeAutoScrollActivity,
     isAutoScrollEnabled,
     isAutoScrollPaused,
 } from './auto-scroll';
@@ -24,6 +27,8 @@ class AutoScrollHarness {
     nextRafId = 1;
     rafQueue = new Map<number, FrameRequestCallback>();
     scrollToCalls: ScrollToCall[] = [];
+    scrollYReads = 0;
+    scrollHeightReads = 0;
     listeners = new Map<string, Set<(event: any) => void>>();
     htmlClasses = new Set<string>();
     appended: any[] = [];
@@ -48,7 +53,7 @@ class AutoScrollHarness {
         (globalThis as any).performance = { now: () => this.now };
 
         const docEl = {
-            get scrollHeight() { return harness.scrollHeight; },
+            get scrollHeight() { harness.scrollHeightReads += 1; return harness.scrollHeight; },
             classList: {
                 toggle: (token: string, force?: boolean) => {
                     const next = force === undefined ? !harness.htmlClasses.has(token) : force;
@@ -62,7 +67,7 @@ class AutoScrollHarness {
         (globalThis as any).document = {
             documentElement: docEl,
             body: {
-                get scrollHeight() { return harness.scrollHeight; },
+                get scrollHeight() { harness.scrollHeightReads += 1; return harness.scrollHeight; },
                 appendChild: (el: any) => {
                     harness.appended.push(el);
                     return el;
@@ -81,7 +86,7 @@ class AutoScrollHarness {
             querySelector: () => null,
         };
         (globalThis as any).window = {
-            get scrollY() { return harness.scrollY; },
+            get scrollY() { harness.scrollYReads += 1; return harness.scrollY; },
             get innerHeight() { return harness.innerHeight; },
             get innerWidth() { return harness.innerWidth; },
             get devicePixelRatio() { return harness.devicePixelRatio; },
@@ -135,6 +140,8 @@ class AutoScrollHarness {
         this.now = 1000;
         this.rafQueue.clear();
         this.scrollToCalls = [];
+        this.scrollYReads = 0;
+        this.scrollHeightReads = 0;
         this.htmlClasses.clear();
         this.appended = [];
     }
@@ -268,5 +275,46 @@ describe('auto-scroll document scrolling & interaction', () => {
         harness.runFor(1000);
         expect(harness.scrollY).toBeGreaterThan(0);
         expect(harness.scrollY).toBeLessThan(200);
+    });
+
+    it('keeps steady scrolling free of layout reads and reports progress at 1Hz', () => {
+        const progressAt: number[] = [];
+        setAutoScrollProgressCallback(() => progressAt.push(harness.now));
+        setAutoScroll(true, 200);
+        const scrollYReadsAfterStart = harness.scrollYReads;
+        const scrollHeightReadsAfterStart = harness.scrollHeightReads;
+
+        harness.runFor(3600);
+
+        expect(harness.scrollYReads).toBe(scrollYReadsAfterStart);
+        expect(harness.scrollHeightReads).toBe(scrollHeightReadsAfterStart);
+        expect(progressAt.length).toBeGreaterThanOrEqual(3);
+        expect(progressAt.length).toBeLessThanOrEqual(4);
+
+        // 外部跳转（目录/进度条/边缘窥视）显式同步锚点，不再靠定时读 scrollY 发现。
+        harness.scrollY = 2000;
+        notifyAutoScrollExternalScroll();
+        harness.runFor(1000);
+        expect(harness.scrollY).toBeGreaterThan(2000);
+        expect(harness.scrollY).toBeLessThan(2200);
+        setAutoScrollProgressCallback(null);
+    });
+
+    it('publishes armed state changes for prefetch gating', () => {
+        const states: boolean[] = [];
+        const unsubscribe = subscribeAutoScrollActivity((armed) => states.push(armed));
+
+        setAutoScroll(true, 200);
+        expect(states.at(-1)).toBe(true);
+
+        harness.emit('touchstart', touchEvent(400, 500));
+        harness.emit('touchend', touchEvent(400, 500, false));
+        expect(states.at(-1)).toBe(false);
+
+        harness.emit('touchstart', touchEvent(400, 500));
+        harness.emit('touchend', touchEvent(400, 500, false));
+        expect(states.at(-1)).toBe(true);
+
+        unsubscribe();
     });
 });
