@@ -675,6 +675,8 @@ class WebEngineController : ReaderEngineHandle {
             is ReaderOutboundEvent.PrevChapter -> bridge?.state?.onPrevChapter?.invoke()
             is ReaderOutboundEvent.NextChapter -> bridge?.state?.onNextChapter?.invoke()
             is ReaderOutboundEvent.AutoScrollPaused -> bridge?.state?.onAutoScrollPaused?.invoke()
+            is ReaderOutboundEvent.AutoScrollPauseState ->
+                bridge?.state?.onAutoScrollPauseState?.invoke(event.paused)
             is ReaderOutboundEvent.Haptic -> bridge?.onHaptic(
                 if (event.type == HapticFeedbackType.TURN) "turn" else "boundary"
             )

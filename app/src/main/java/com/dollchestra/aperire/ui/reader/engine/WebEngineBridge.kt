@@ -203,6 +203,7 @@ class WebBridgeHandler(
         const val EVENT_PREV_CHAPTER = "PREV_CHAPTER"
         const val EVENT_NEXT_CHAPTER = "NEXT_CHAPTER"
         const val EVENT_AUTO_SCROLL_PAUSED = "AUTO_SCROLL_PAUSED"
+        const val EVENT_AUTO_SCROLL_PAUSE_STATE = "AUTO_SCROLL_PAUSE_STATE"
         const val EVENT_HAPTIC = "HAPTIC"
         const val EVENT_ERROR = "ERROR"
 
@@ -254,6 +255,9 @@ class WebBridgeHandler(
                 EVENT_PREV_CHAPTER -> ReaderOutboundEvent.PrevChapter
                 EVENT_NEXT_CHAPTER -> ReaderOutboundEvent.NextChapter
                 EVENT_AUTO_SCROLL_PAUSED -> ReaderOutboundEvent.AutoScrollPaused
+                EVENT_AUTO_SCROLL_PAUSE_STATE -> {
+                    ReaderJson.decodeFromString<ReaderOutboundEvent.AutoScrollPauseState>(safeJsonStr)
+                }
                 EVENT_HAPTIC -> ReaderJson.decodeFromString<ReaderOutboundEvent.Haptic>(safeJsonStr)
                 EVENT_ERROR -> ReaderJson.decodeFromString<ReaderOutboundEvent.Error>(safeJsonStr)
                 else -> ReaderOutboundEvent.UnknownEvent(rawType)

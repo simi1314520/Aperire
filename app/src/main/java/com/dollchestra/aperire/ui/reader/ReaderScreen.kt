@@ -527,6 +527,17 @@ fun ReaderScreen(
                             }
                         },
                         onAutoScrollPaused = { viewModel.setAutoScrollEnabled(false) },
+                        onAutoScrollPauseState = { paused ->
+                            // 自动阅读暂停时自动显示顶栏/底栏，恢复时隐藏；
+                            // 暂停中单击正文仍可恢复，菜单区域可正常操作。
+                            chromeMode = when {
+                                paused && chromeMode is ReaderChromeMode.Immersive ->
+                                    ReaderChromeMode.Controls()
+                                !paused && chromeMode is ReaderChromeMode.Controls ->
+                                    ReaderChromeMode.Immersive
+                                else -> chromeMode
+                            }
+                        },
                         prevBook = adjacentBooksState.prevBook,
                         nextBook = adjacentBooksState.nextBook,
                         onPrevBook = {

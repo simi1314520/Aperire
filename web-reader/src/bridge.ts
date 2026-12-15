@@ -50,6 +50,7 @@ export interface ReaderOutboundEventMap {
     PREV_CHAPTER: Record<string, never>;
     NEXT_CHAPTER: Record<string, never>;
     AUTO_SCROLL_PAUSED: Record<string, never>;
+    AUTO_SCROLL_PAUSE_STATE: { paused: boolean };
     HAPTIC: { type: 'boundary' | 'turn' };
     TEXT_SELECTION_CHANGED: {
         active: boolean;
@@ -368,6 +369,11 @@ export const Bridge = {
 
     onAutoScrollPaused(): void {
         this.sendEvent('AUTO_SCROLL_PAUSED');
+    },
+
+    /** 自动阅读暂停/恢复状态变化：宿主据此显示/隐藏顶栏底栏菜单。 */
+    onAutoScrollPauseState(paused: boolean): void {
+        this.sendEvent('AUTO_SCROLL_PAUSE_STATE', { paused });
     },
 
     /** 自动滚动开关变化时调用：开启期间进度回传节流到 250ms 一次，关闭时立即补发最新进度。 */

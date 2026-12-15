@@ -491,6 +491,12 @@ sealed class ReaderOutboundEvent {
     data object AutoScrollPaused : ReaderOutboundEvent()
 
     @Serializable
+    @SerialName("AUTO_SCROLL_PAUSE_STATE")
+    data class AutoScrollPauseState(
+        val paused: Boolean = false
+    ) : ReaderOutboundEvent()
+
+    @Serializable
     @SerialName("HAPTIC")
     data class Haptic(
         val type: HapticFeedbackType = HapticFeedbackType.BOUNDARY

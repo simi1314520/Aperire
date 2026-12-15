@@ -67,6 +67,7 @@ data class ReaderCanvasState(
     val onPrevChapter: () -> Unit,
     val onNextChapter: () -> Unit,
     val onAutoScrollPaused: (() -> Unit)? = null,
+    val onAutoScrollPauseState: ((Boolean) -> Unit)? = null,
     val prevBook: Book? = null,
     val nextBook: Book? = null,
     val onPrevBook: (() -> Unit)? = null,

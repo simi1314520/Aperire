@@ -154,11 +154,11 @@ function updateHint(): void {
     }
     if (!hintEl) {
         hintEl = document.createElement('div');
-        hintEl.textContent = '已暂停 · 点一下继续 · 长按打开菜单';
+        hintEl.textContent = '已暂停 · 点一下继续';
         hintEl.style.cssText = [
             'position:fixed',
             'left:50%',
-            'bottom:56px',
+            'bottom:168px',
             'transform:translateX(-50%)',
             'z-index:2147483647',
             'pointer-events:none',
@@ -175,12 +175,17 @@ function updateHint(): void {
 }
 
 function setPaused(next: boolean): void {
+    const changed = paused !== next;
     paused = next;
     updateHint();
     if (paused) {
         stopRaf();
         // 暂停后回到真实滚动，手动滑动/选区/链接都按普通页面工作。
         commitTransform();
+    }
+    if (changed && enabled) {
+        // 暂停时宿主自动显示顶栏/底栏菜单，恢复时隐藏；单击正文仍可恢复。
+        Bridge.onAutoScrollPauseState(paused);
     }
 }
 
