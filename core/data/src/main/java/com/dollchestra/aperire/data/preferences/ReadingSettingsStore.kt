@@ -126,6 +126,8 @@ class ReadingSettingsStore(context: Context) {
         // 自动翻页与手势
         val AUTO_TURN_ENABLED = booleanPreferencesKey("auto_turn_enabled")
         val AUTO_TURN_INTERVAL_SECONDS = intPreferencesKey("auto_turn_interval_seconds")
+        val AUTO_SCROLL_ENABLED = booleanPreferencesKey("auto_scroll_enabled")
+        val AUTO_SCROLL_SPEED_LINES_PER_MINUTE = intPreferencesKey("auto_scroll_speed_lines_per_minute")
         val DOUBLE_TAP_ACTION = stringPreferencesKey("double_tap_action")
 
         // 语音朗读 (TTS)
@@ -403,6 +405,9 @@ class ReadingSettingsStore(context: Context) {
                 customTapGridActions = customTapGridActions,
                 autoTurnEnabled = preferences[Keys.AUTO_TURN_ENABLED] ?: default.autoTurnEnabled,
                 autoTurnIntervalSeconds = preferences[Keys.AUTO_TURN_INTERVAL_SECONDS] ?: default.autoTurnIntervalSeconds,
+                autoScrollEnabled = preferences[Keys.AUTO_SCROLL_ENABLED] ?: default.autoScrollEnabled,
+                autoScrollSpeedLinesPerMinute = preferences[Keys.AUTO_SCROLL_SPEED_LINES_PER_MINUTE]
+                    ?: default.autoScrollSpeedLinesPerMinute,
                 doubleTapAction = preferences[Keys.DOUBLE_TAP_ACTION].toEnumOrDefault(default.doubleTapAction),
                 ttsSpeechRate = (preferences[Keys.TTS_SPEECH_RATE] ?: default.ttsSpeechRate)
                     .coerceIn(ReadingSettings.MIN_TTS_SPEECH_RATE, ReadingSettings.MAX_TTS_SPEECH_RATE),
@@ -583,6 +588,8 @@ class ReadingSettingsStore(context: Context) {
         this[Keys.CUSTOM_TAP_GRID_ACTIONS] = settings.customTapGridActions.joinToString(",") { it.name }
         this[Keys.AUTO_TURN_ENABLED] = settings.autoTurnEnabled
         this[Keys.AUTO_TURN_INTERVAL_SECONDS] = settings.autoTurnIntervalSeconds
+        this[Keys.AUTO_SCROLL_ENABLED] = settings.autoScrollEnabled
+        this[Keys.AUTO_SCROLL_SPEED_LINES_PER_MINUTE] = settings.autoScrollSpeedLinesPerMinute
         this[Keys.DOUBLE_TAP_ACTION] = settings.doubleTapAction.name
         this[Keys.TTS_SPEECH_RATE] = settings.ttsSpeechRate.coerceIn(
             ReadingSettings.MIN_TTS_SPEECH_RATE,
@@ -745,6 +752,11 @@ class ReadingSettingsStore(context: Context) {
 
     suspend fun updateAutoTurnIntervalSeconds(seconds: Int) =
         updateKey(Keys.AUTO_TURN_INTERVAL_SECONDS, seconds)
+
+    suspend fun updateAutoScrollEnabled(enabled: Boolean) = updateKey(Keys.AUTO_SCROLL_ENABLED, enabled)
+
+    suspend fun updateAutoScrollSpeedLinesPerMinute(linesPerMinute: Int) =
+        updateKey(Keys.AUTO_SCROLL_SPEED_LINES_PER_MINUTE, linesPerMinute)
 
     suspend fun updateDoubleTapAction(action: DoubleTapAction) =
         updateKey(Keys.DOUBLE_TAP_ACTION, action.name)

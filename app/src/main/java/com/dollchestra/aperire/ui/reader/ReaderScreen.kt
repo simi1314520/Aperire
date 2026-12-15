@@ -298,6 +298,8 @@ fun ReaderScreen(
             onUpdateDockActionOrder = viewModel::updateDockActionOrder,
             onSetAutoTurnEnabled = viewModel::setAutoTurnEnabled,
             onUpdateAutoTurnIntervalSeconds = viewModel::updateAutoTurnIntervalSeconds,
+            onSetAutoScrollEnabled = viewModel::setAutoScrollEnabled,
+            onUpdateAutoScrollSpeedLinesPerMinute = viewModel::updateAutoScrollSpeedLinesPerMinute,
             onToggleTtsPlayPause = viewModel::toggleTtsPlayPause,
             onStopTts = viewModel::stopTts,
             onSkipTtsPreviousSentence = viewModel::skipTtsPreviousSentence,
@@ -524,6 +526,7 @@ fun ReaderScreen(
                                 viewModel.switchChapter(uiState.currentChapterIndex + 1, isJump = false)
                             }
                         },
+                        onAutoScrollPaused = { viewModel.setAutoScrollEnabled(false) },
                         prevBook = adjacentBooksState.prevBook,
                         nextBook = adjacentBooksState.nextBook,
                         onPrevBook = {
@@ -807,6 +810,8 @@ private data class ReaderChromeControlsActions(
     val onUpdateDockActionOrder: (List<ReaderDockAction>) -> Unit,
     val onSetAutoTurnEnabled: (Boolean) -> Unit,
     val onUpdateAutoTurnIntervalSeconds: (Int) -> Unit,
+    val onSetAutoScrollEnabled: (Boolean) -> Unit,
+    val onUpdateAutoScrollSpeedLinesPerMinute: (Int) -> Unit,
     val onToggleTtsPlayPause: () -> Unit,
     val onStopTts: () -> Unit,
     val onSkipTtsPreviousSentence: () -> Unit,
@@ -1226,6 +1231,7 @@ private fun BoxScope.ReaderChromeControlsOverlay(
         chromeMode,
         isCurrentBookTtsActive,
         settings.autoTurnEnabled,
+        settings.autoScrollEnabled,
         settings.dockActionOrder,
         settings.themeMode,
         settings.pageMode,
@@ -1354,7 +1360,14 @@ private fun ReaderDockActionConfigContent(
                 actions.onSetAutoTurnEnabled(nextEnabled)
                 if (nextEnabled) onDismissControls()
             },
-            onCommitIntervalSeconds = actions.onUpdateAutoTurnIntervalSeconds
+            onCommitIntervalSeconds = actions.onUpdateAutoTurnIntervalSeconds,
+            autoScrollEnabled = settings.autoScrollEnabled,
+            autoScrollSpeedLinesPerMinute = settings.autoScrollSpeedLinesPerMinute,
+            onToggleAutoScrollEnabled = { nextEnabled ->
+                actions.onSetAutoScrollEnabled(nextEnabled)
+                if (nextEnabled) onDismissControls()
+            },
+            onCommitAutoScrollSpeedLinesPerMinute = actions.onUpdateAutoScrollSpeedLinesPerMinute
         )
         ReaderDockAction.ReadAloud -> ReaderTtsPanel(
             state = ttsState,
@@ -1476,11 +1489,11 @@ private fun buildReaderDockActions(
         ),
         ReaderDockAction.AutoTurn to DockActionItem.PanelLauncher(
             action = ReaderDockAction.AutoTurn,
-            icon = if (settings.autoTurnEnabled) AperireIcons.Pause else AperireIcons.PlayArrow,
+            icon = if (settings.autoTurnEnabled || settings.autoScrollEnabled) AperireIcons.Pause else AperireIcons.PlayArrow,
             contentDescription = autoTurnDesc,
             label = autoTurnDesc,
             isPanelOpen = isAutoTurnPanelOpen,
-            isHighlighted = isAutoTurnPanelOpen || settings.autoTurnEnabled,
+            isHighlighted = isAutoTurnPanelOpen || settings.autoTurnEnabled || settings.autoScrollEnabled,
             onOpenPanel = { togglePanel(ReaderDockAction.AutoTurn, isAutoTurnPanelOpen) }
         ),
         ReaderDockAction.ReadAloud to DockActionItem.PanelLauncher(

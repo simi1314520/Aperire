@@ -27,6 +27,10 @@
     <string name="reader_auto_turn_stop">停止</string>
     <string name="reader_auto_turn_decrease_interval">缩短间隔</string>
     <string name="reader_auto_turn_increase_interval">延长间隔</string>
+    <string name="reader_action_auto_scroll">自动滚动</string>
+    <string name="reader_auto_scroll_speed_val">%1$d 行/分</string>
+    <string name="reader_auto_scroll_decrease_speed">降低自动滚动速度</string>
+    <string name="reader_auto_scroll_increase_speed">提高自动滚动速度</string>
     <string name="reader_no_illustrations">本书暂无插图</string>
     <string name="reader_empty_book">本书暂无可读章节</string>
     <string name="reader_book_not_found">书籍不存在</string>

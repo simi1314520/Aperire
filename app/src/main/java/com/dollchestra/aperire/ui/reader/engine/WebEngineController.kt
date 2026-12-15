@@ -581,6 +581,21 @@ class WebEngineController : ReaderEngineHandle {
     fun turnPage(forward: Boolean, instant: Boolean = false, silent: Boolean = false) =
         sendCommandOrQueue(ReaderInboundCommand.TurnPage(forward, instant, silent))
 
+    private var lastAutoScrollCommand: ReaderInboundCommand.SetAutoScroll? = null
+
+    fun setAutoScroll(enabled: Boolean, speedLinesPerMinute: Int) {
+        val command = ReaderInboundCommand.SetAutoScroll(
+            enabled = enabled,
+            speedLinesPerMinute = speedLinesPerMinute.coerceIn(
+                ReadingSettings.MIN_AUTO_SCROLL_SPEED_LINES_PER_MINUTE,
+                ReadingSettings.MAX_AUTO_SCROLL_SPEED_LINES_PER_MINUTE
+            )
+        )
+        if (lastAutoScrollCommand == command) return
+        lastAutoScrollCommand = command
+        sendCommandOrQueue(command)
+    }
+
     override fun seekInChapter(
         progress: Float,
         page: Int,
@@ -659,6 +674,7 @@ class WebEngineController : ReaderEngineHandle {
             is ReaderOutboundEvent.ImageLongPress -> bridge?.state?.onImageLongPress?.invoke(event)
             is ReaderOutboundEvent.PrevChapter -> bridge?.state?.onPrevChapter?.invoke()
             is ReaderOutboundEvent.NextChapter -> bridge?.state?.onNextChapter?.invoke()
+            is ReaderOutboundEvent.AutoScrollPaused -> bridge?.state?.onAutoScrollPaused?.invoke()
             is ReaderOutboundEvent.Haptic -> bridge?.onHaptic(
                 if (event.type == HapticFeedbackType.TURN) "turn" else "boundary"
             )
@@ -859,6 +875,7 @@ class WebEngineController : ReaderEngineHandle {
         is ReaderInboundCommand.SetBookBoundaries,
         is ReaderInboundCommand.SetSearchHighlights,
         is ReaderInboundCommand.SetTtsHighlight,
+        is ReaderInboundCommand.SetAutoScroll,
         is ReaderInboundCommand.ReloadChapter -> 2
         is ReaderInboundCommand.Navigate -> 3
         is ReaderInboundCommand.TurnPage,

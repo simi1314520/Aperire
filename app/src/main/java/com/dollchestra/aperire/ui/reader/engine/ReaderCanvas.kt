@@ -66,6 +66,7 @@ data class ReaderCanvasState(
     val onImageLongPress: ((ReaderOutboundEvent.ImageLongPress) -> Unit)? = null,
     val onPrevChapter: () -> Unit,
     val onNextChapter: () -> Unit,
+    val onAutoScrollPaused: (() -> Unit)? = null,
     val prevBook: Book? = null,
     val nextBook: Book? = null,
     val onPrevBook: (() -> Unit)? = null,

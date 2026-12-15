@@ -427,6 +427,17 @@ fun ReaderWebCanvas(
         onTurnPage = { pageTurnController.requestProgrammaticTurn(forward = true) },
     )
 
+    val autoScrollActive = settings.autoScrollEnabled &&
+        settings.pageMode == PageMode.Scroll &&
+        !showControls && !isCover && !state.isTtsPlaying &&
+        enginePhase is WebEnginePhase.Ready && !isSelectionActive
+    LaunchedEffect(controller, autoScrollActive, settings.autoScrollSpeedLinesPerMinute) {
+        controller.setAutoScroll(
+            enabled = autoScrollActive,
+            speedLinesPerMinute = settings.autoScrollSpeedLinesPerMinute
+        )
+    }
+
     var acquiredFromPool by remember(webViewRecreateEpoch, controller) { mutableStateOf(false) }
     val developerSettings by remember(context) {
         AppDataRegistry.developerSettingsStore(context).settingsState

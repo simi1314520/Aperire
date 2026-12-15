@@ -27,6 +27,10 @@
     <string name="reader_auto_turn_stop">停止</string>
     <string name="reader_auto_turn_decrease_interval">間隔を短くする</string>
     <string name="reader_auto_turn_increase_interval">間隔を長くする</string>
+    <string name="reader_action_auto_scroll">自動スクロール</string>
+    <string name="reader_auto_scroll_speed_val">%1$d 行/分</string>
+    <string name="reader_auto_scroll_decrease_speed">自動スクロール速度を下げる</string>
+    <string name="reader_auto_scroll_increase_speed">自動スクロール速度を上げる</string>
     <string name="reader_no_illustrations">この本には挿絵がありません</string>
     <string name="reader_empty_book">この本には読める章がありません</string>
     <string name="reader_book_not_found">書籍が見つかりません</string>

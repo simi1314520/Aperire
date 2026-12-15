@@ -49,6 +49,7 @@ export interface ReaderOutboundEventMap {
     };
     PREV_CHAPTER: Record<string, never>;
     NEXT_CHAPTER: Record<string, never>;
+    AUTO_SCROLL_PAUSED: Record<string, never>;
     HAPTIC: { type: 'boundary' | 'turn' };
     TEXT_SELECTION_CHANGED: {
         active: boolean;
@@ -177,6 +178,12 @@ export interface InboundTurnPageCommand {
 
 export type ChapterSeekMode = 'preview' | 'commit' | 'cancel';
 
+export interface InboundSetAutoScrollCommand {
+    type: 'SET_AUTO_SCROLL';
+    enabled: boolean;
+    speedLinesPerMinute?: number;
+}
+
 export interface InboundSeekInChapterCommand {
     type: 'SEEK_IN_CHAPTER';
     progress: number;
@@ -218,6 +225,7 @@ export type ReaderInboundCommand =
     | InboundUpdateGesturesCommand
     | InboundNavigateCommand
     | InboundTurnPageCommand
+    | InboundSetAutoScrollCommand
     | InboundSeekInChapterCommand
     | InboundClearSelectionCommand
     | InboundSetSearchHighlightsCommand
@@ -334,6 +342,10 @@ export const Bridge = {
 
     onNextChapter(): void {
         this.sendEvent('NEXT_CHAPTER');
+    },
+
+    onAutoScrollPaused(): void {
+        this.sendEvent('AUTO_SCROLL_PAUSED');
     },
 
     onProgressUpdate(
@@ -470,6 +482,12 @@ export function validateInboundCommand(cmd: any): boolean {
             return !!cmd.tapConfig && typeof cmd.tapConfig === 'object';
         case 'TURN_PAGE':
             return typeof cmd.forward === 'boolean';
+        case 'SET_AUTO_SCROLL':
+            return (
+                typeof cmd.enabled === 'boolean' &&
+                (cmd.speedLinesPerMinute === undefined ||
+                    (typeof cmd.speedLinesPerMinute === 'number' && Number.isFinite(cmd.speedLinesPerMinute)))
+            );
         case 'SEEK_IN_CHAPTER':
             return (
                 typeof cmd.progress === 'number' &&

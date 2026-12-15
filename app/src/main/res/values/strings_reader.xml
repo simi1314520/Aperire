@@ -27,6 +27,10 @@
     <string name="reader_auto_turn_stop">Stop</string>
     <string name="reader_auto_turn_decrease_interval">Decrease interval</string>
     <string name="reader_auto_turn_increase_interval">Increase interval</string>
+    <string name="reader_action_auto_scroll">Auto-scroll</string>
+    <string name="reader_auto_scroll_speed_val">%1$d lines/min</string>
+    <string name="reader_auto_scroll_decrease_speed">Decrease auto-scroll speed</string>
+    <string name="reader_auto_scroll_increase_speed">Increase auto-scroll speed</string>
     <string name="reader_no_illustrations">No illustrations in this book</string>
     <string name="reader_empty_book">No readable chapters</string>
     <string name="reader_book_not_found">Book not found</string>

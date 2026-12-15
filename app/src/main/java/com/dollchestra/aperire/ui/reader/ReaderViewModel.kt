@@ -935,7 +935,30 @@ class ReaderViewModel(
     }
 
     fun setAutoTurnEnabled(enabled: Boolean) {
-        viewModelScope.launch { settingsStore.updateAutoTurnEnabled(enabled) }
+        viewModelScope.launch {
+            if (enabled) settingsStore.updateAutoScrollEnabled(false)
+            settingsStore.updateAutoTurnEnabled(enabled)
+        }
+    }
+
+    fun setAutoScrollEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            if (enabled) {
+                settingsStore.updateAutoTurnEnabled(false)
+                if (settings.value.pageMode != PageMode.Scroll) {
+                    settingsStore.updatePageMode(PageMode.Scroll)
+                }
+            }
+            settingsStore.updateAutoScrollEnabled(enabled)
+        }
+    }
+
+    fun updateAutoScrollSpeedLinesPerMinute(linesPerMinute: Int) {
+        val clamped = linesPerMinute.coerceIn(
+            ReadingSettings.MIN_AUTO_SCROLL_SPEED_LINES_PER_MINUTE,
+            ReadingSettings.MAX_AUTO_SCROLL_SPEED_LINES_PER_MINUTE
+        )
+        viewModelScope.launch { settingsStore.updateAutoScrollSpeedLinesPerMinute(clamped) }
     }
 
     fun toggleAutoTurn() = setAutoTurnEnabled(!settings.value.autoTurnEnabled)

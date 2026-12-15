@@ -9,6 +9,7 @@ import {
     type ReaderInboundCommand
 } from './bridge';
 import { readerStore, getMetadata } from './store';
+import { setAutoScroll } from './auto-scroll';
 
 export function handleReaderCommand(cmd: ReaderInboundCommand): void {
     switch (cmd.type) {
@@ -177,6 +178,9 @@ export function handleReaderCommand(cmd: ReaderInboundCommand): void {
             }
             break;
         }
+        case 'SET_AUTO_SCROLL':
+            setAutoScroll(Boolean(cmd.enabled), cmd.speedLinesPerMinute ?? 40);
+            break;
         case 'SEEK_IN_CHAPTER': {
             const mode = cmd.mode === 'commit' || cmd.mode === 'cancel' ? cmd.mode : 'preview';
             const page = typeof cmd.page === 'number' && Number.isFinite(cmd.page) && cmd.page >= 1

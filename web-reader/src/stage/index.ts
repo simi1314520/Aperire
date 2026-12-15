@@ -6,6 +6,7 @@ import { ScrollLayout } from './scroll-layout';
 import { ChapterCache, parseChapterSection } from './cache';
 import { annotateSectionIfEnabled } from './blank-lines';
 import { Bridge } from '../bridge';
+import { notifyAutoScrollChapterReady } from '../auto-scroll';
 import { readerStore, getMetadata, isPaged, isVerticalWriting, isRtlProgression, getScrollStepFraction, isScrollGuideLineEnabled, usesNativePageTurnAnimation } from '../store';
 import { subscribeViewportResize, upsertHeadStyle } from '../theme';
 import {
@@ -817,6 +818,7 @@ export class StageManager {
 
             this.finishTransition(epoch, true);
             Bridge.notifyStageReady(resolvedChapter, meta.bookUuid);
+            notifyAutoScrollChapterReady();
             this.notifyNavigationComplete(requestId, resolvedChapter, true);
             this.cache.scheduleWindowPreload(resolvedChapter);
             if (this.activeTtsAnchor && this.ttsHighlightTarget?.autoScroll && this.ttsHighlightTarget.chapterIndex === resolvedChapter) {
@@ -917,6 +919,7 @@ export class StageManager {
             this.finishTransition(epoch, wasMounted);
             activeEngine.restoreProgress(progress, blockIndex, this.currentChapterIndex, targetImagePath, activeSearchAnchor, targetAnchor);
             Bridge.notifyStageReady(this.currentChapterIndex, meta.bookUuid);
+            notifyAutoScrollChapterReady();
             if (requestId && requestId > 0) {
                 this.notifyNavigationComplete(requestId, this.currentChapterIndex, true);
             }

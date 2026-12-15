@@ -506,6 +506,8 @@ data class ReadingSettings(
 
     val autoTurnEnabled: Boolean = false,
     val autoTurnIntervalSeconds: Int = DEFAULT_AUTO_TURN_INTERVAL_SECONDS,
+    val autoScrollEnabled: Boolean = false,
+    val autoScrollSpeedLinesPerMinute: Int = DEFAULT_AUTO_SCROLL_SPEED_LINES_PER_MINUTE,
     val doubleTapAction: DoubleTapAction = DoubleTapAction.None,
 
     val ttsSpeechRate: Float = DEFAULT_TTS_SPEECH_RATE,
@@ -851,6 +853,9 @@ data class ReadingSettings(
         const val MIN_AUTO_TURN_INTERVAL_SECONDS = 3
         const val MAX_AUTO_TURN_INTERVAL_SECONDS = 30
         const val DEFAULT_AUTO_TURN_INTERVAL_SECONDS = 5
+        const val MIN_AUTO_SCROLL_SPEED_LINES_PER_MINUTE = 5
+        const val MAX_AUTO_SCROLL_SPEED_LINES_PER_MINUTE = 300
+        const val DEFAULT_AUTO_SCROLL_SPEED_LINES_PER_MINUTE = 40
         const val MIN_TTS_SPEECH_RATE = 0.5f
         const val MAX_TTS_SPEECH_RATE = 3.0f
         const val DEFAULT_TTS_SPEECH_RATE = 1.0f

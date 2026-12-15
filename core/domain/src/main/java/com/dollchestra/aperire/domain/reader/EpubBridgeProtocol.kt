@@ -318,6 +318,13 @@ sealed class ReaderInboundCommand {
     ) : ReaderInboundCommand()
 
     @Serializable
+    @SerialName("SET_AUTO_SCROLL")
+    data class SetAutoScroll(
+        val enabled: Boolean,
+        val speedLinesPerMinute: Int = ReadingSettings.DEFAULT_AUTO_SCROLL_SPEED_LINES_PER_MINUTE
+    ) : ReaderInboundCommand()
+
+    @Serializable
     @SerialName("SEEK_IN_CHAPTER")
     data class SeekInChapter(
         val progress: Float,
@@ -478,6 +485,10 @@ sealed class ReaderOutboundEvent {
     @Serializable
     @SerialName("NEXT_CHAPTER")
     data object NextChapter : ReaderOutboundEvent()
+
+    @Serializable
+    @SerialName("AUTO_SCROLL_PAUSED")
+    data object AutoScrollPaused : ReaderOutboundEvent()
 
     @Serializable
     @SerialName("HAPTIC")
