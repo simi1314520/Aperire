@@ -1,6 +1,7 @@
 package com.dollchestra.aperire.ui.reader.engine
 
 import android.annotation.SuppressLint
+import android.graphics.Color as AndroidColor
 import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
 import com.dollchestra.aperire.data.diagnostics.AppLog
@@ -30,6 +31,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
@@ -62,6 +64,8 @@ private const val CHROME_EXIT_SNAPSHOT_SETTLE_MS = 380L
 private const val LOCAL_INITIAL_PAINT_TIMEOUT_MS = 6_000L
 
 private class AcquiredWebViewHolder(var value: AcquiredReaderWebView? = null)
+
+private class AppliedWebBackground(var value: Int = Int.MIN_VALUE)
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -107,6 +111,12 @@ fun ReaderWebCanvas(
 
     val bgHex = remember(readingColors.background) { readingColors.background.toRgbHex() }
     val fgHex = remember(readingColors.onBackground) { readingColors.onBackground.toRgbHex() }
+    // 阅读态 WebView 原生背景使用不透明纸色：透明背景会让 Chromium 走透明合成，
+    // 逐帧滚动时旧图块不清屏、新字叠在旧字上（重影）。封面叠加态仍保持透明。
+    val paperColorArgb = remember(readingColors.background) {
+        readingColors.background.copy(alpha = 1f).toArgb()
+    }
+    val latestPaperColorArgb by rememberUpdatedState(paperColorArgb)
     val bookVirtualBase = remember(book.bookUuid) { BookAssetProvider.getVirtualDomain(book.bookUuid) }
 
     val latestStateRef = rememberUpdatedState(state)
@@ -439,6 +449,19 @@ fun ReaderWebCanvas(
     }
 
     var acquiredFromPool by remember(webViewRecreateEpoch, controller) { mutableStateOf(false) }
+    val appliedWebBackground = remember(sessionKey, controller, webViewRecreateEpoch) { AppliedWebBackground() }
+    // 仅在目标颜色变化时下发，避免进度更新引发的重组反复 setBackgroundColor 触发整页重绘。
+    val applyWebBackground: (ReaderWebView) -> Unit = { webView ->
+        val desiredColor = if (latestStateRef.value.uiState.isCurrentChapterCover) {
+            AndroidColor.TRANSPARENT
+        } else {
+            latestPaperColorArgb
+        }
+        if (appliedWebBackground.value != desiredColor) {
+            webView.setBackgroundColor(desiredColor)
+            appliedWebBackground.value = desiredColor
+        }
+    }
     val developerSettings by remember(context) {
         AppDataRegistry.developerSettingsStore(context).settingsState
     }.collectAsState()
@@ -466,6 +489,7 @@ fun ReaderWebCanvas(
                     activeWebViewHolder.value = acquired
                     acquiredFromPool = acquired.acquiredFromPool
                     acquired.webView.apply {
+                        applyWebBackground(this)
                         onNativePageTurnDown = pageTurnController::onTouchDown
                         onNativePageTurnDragStart = pageTurnController::beginDrag
                         onNativePageTurnDragMove = pageTurnController::updateDrag
@@ -573,6 +597,7 @@ fun ReaderWebCanvas(
                     }
                 },
                 update = { webView ->
+                    applyWebBackground(webView)
                     webView.isScrollMode = isScrollMode
                     webView.isVerticalWriting = resolvedLayout.isVertical
                     webView.isRtlProgression = resolvedLayout.isRtl

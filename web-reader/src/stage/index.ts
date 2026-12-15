@@ -6,7 +6,7 @@ import { ScrollLayout } from './scroll-layout';
 import { ChapterCache, parseChapterSection } from './cache';
 import { annotateSectionIfEnabled } from './blank-lines';
 import { Bridge } from '../bridge';
-import { notifyAutoScrollChapterReady, setAutoScrollProgressListener } from '../auto-scroll';
+import { notifyAutoScrollChapterReady } from '../auto-scroll';
 import { readerStore, getMetadata, isPaged, isVerticalWriting, isRtlProgression, getScrollStepFraction, isScrollGuideLineEnabled, usesNativePageTurnAnimation } from '../store';
 import { subscribeViewportResize, upsertHeadStyle } from '../theme';
 import {
@@ -118,10 +118,6 @@ export class StageManager {
     readonly scrollLayout = new ScrollLayout();
 
     constructor() {
-        // 自动滚动 transform 驱动期间没有 scroll 事件，靠 tick 节流回调刷新进度。
-        setAutoScrollProgressListener(() => {
-            if (this.isStageSettled()) this.checkScrollState();
-        });
         if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
             window.addEventListener('scroll', this.onScrollPassive, { passive: true });
             window.addEventListener('wheel', this.onUserInteraction, { passive: true });

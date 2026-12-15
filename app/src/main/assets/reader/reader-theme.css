@@ -614,18 +614,12 @@ body {
     height: 0 !important;
 }
 
-/* 自动滚动期间恢复不透明纸面背景：透明 WebView 逐帧滚动易残影叠字，
-   不透明背景让合成器按普通图块擦除重绘。颜色与原生背景层同源（--reader-bg）。 */
+/* 自动滚动期间页面自身保持不透明纸面背景，与宿主侧不透明 WebView 背景一致，
+   让 Chromium 图块按不透明内容光栅化。颜色与原生背景层同源（--reader-bg）。 */
 html.mr-auto-scrolling,
 html.mr-auto-scrolling body,
 html.mr-auto-scrolling section.mr-chapter {
     background-color: var(--reader-bg) !important;
-}
-
-/* 自动滚动由 transform 推进 section（独立合成层），合成器只移动已光栅图块。 */
-html.mr-auto-scrolling section.mr-chapter {
-    will-change: transform;
-    backface-visibility: hidden;
 }
 
 /* --- Orthogonal Writing Mode Enforcement --- */

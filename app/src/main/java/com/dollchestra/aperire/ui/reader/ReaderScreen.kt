@@ -859,12 +859,16 @@ private fun ReaderBackgroundLayer(
     isCoverChapter: Boolean,
     coverBackdropAlphaProvider: () -> Float
 ) {
+    // 仅封面章节背板需要随封面淡出改变透明度；普通阅读不额外套一层 graphicsLayer。
+    val layerModifier = if (isCoverChapter) {
+        Modifier.graphicsLayer { alpha = coverBackdropAlphaProvider().coerceIn(0f, 1f) }
+    } else {
+        Modifier
+    }
     Spacer(
         modifier = Modifier
             .fillMaxSize()
-            .graphicsLayer {
-                alpha = if (isCoverChapter) coverBackdropAlphaProvider().coerceIn(0f, 1f) else 1f
-            }
+            .then(layerModifier)
             .drawBehind { drawRect(targetColor) }
     )
 }

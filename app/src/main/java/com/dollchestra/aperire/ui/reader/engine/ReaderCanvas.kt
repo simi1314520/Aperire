@@ -146,14 +146,21 @@ fun ReaderCanvas(
     Box(modifier = modifier.fillMaxSize()) {
         pageWrapper {
             if (shouldMountWeb) {
+                // 仅封面盖在上方时用 0.01f 离屏层避免 HWUI 节流 rAF；正文阅读期间不挂
+                // 常驻 graphicsLayer，让 WebView 直接参与窗口合成，避免整页被额外合成层包住。
+                val webCanvasModifier = if (isCover) {
+                    Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = 0.01f }
+                } else {
+                    Modifier.fillMaxSize()
+                }
                 ReaderWebCanvas(
                     state = state,
                     dampedPullController = dampedPullController,
                     isCoverOverlayActive = isCoverOverlayActive,
                     onEngineReady = onWebEngineReady,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer { alpha = if (isCover) 0.01f else 1f },
+                    modifier = webCanvasModifier,
                 )
             }
         }

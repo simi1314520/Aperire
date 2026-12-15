@@ -2,7 +2,7 @@ import { Bridge } from './bridge';
 import { readerStore } from './store';
 
 /**
- * 自动滚动阅读：requestAnimationFrame 帧同步、绝对时间线推进。
+ * 自动滚动阅读：requestAnimationFrame 帧同步、绝对时间线推进、真实文档滚动。
  * 位置由锚点（时刻+偏移）按速度直接算出，不逐帧累加 dt，
  * 掉帧后下一帧自动补齐到正确位置，不会一顿一顿地追赶。
  * 章末发出 NEXT_CHAPTER，由宿主切到下一章；新章就绪（notifyChapterReady）后继续滚。
@@ -11,15 +11,14 @@ import { readerStore } from './store';
  * 手指按下先冻结滚动，拖动/滑动松手后保持暂停、停在用户位置，之后单击才恢复；
  * 暂停时长按正文呼出菜单（单击已被暂停/恢复占用）。
  *
- * 性能：scrollHeight / 行高 / scrollY 都不逐帧读——读 scrollHeight 会强制同步重排，
- * 是长章节下每帧掉帧的主因。max 与速度每秒最多刷新一次，外部跳转对齐每 300ms 查一次。
+ * 性能：scrollHeight / 行高不逐帧读——读 scrollHeight 会强制同步重排。
+ * max 与速度每秒最多刷新一次，外部跳转对齐每 300ms 查一次。
  *
- * 渲染：逐帧写 scrollTop 在部分 WebView 上图块光栅擦除不净、残影叠字（前两轮
- * 不透明背景+节流仍未消除）。改为 transform 驱动：滚动期间冻结 window scrollY，
- * 对 section.mr-chapter 施加 translate3d(0, -(virtual-base), 0) 独立合成层推进，
- * 合成器只移动已光栅图块、不逐帧重绘文字。暂停/退出/章末时把偏移落回真实
- * scrollTop（同帧完成不跳位）；transform 位移超过阈值时 rebase 一次，避免
- * 合成层位移无限增长。进度读取经 getAutoScrollVirtualOffset 暴露虚拟偏移。
+ * 渲染：不再接管/transform 页面，也不冻结真实滚动。残影的根因在宿主侧：
+ * WebView 被 setBackgroundColor(TRANSPARENT) 置为透明合成，且外层常驻
+ * Compose graphicsLayer，逐帧小步长滚动时合成器只叠加新图块、不清掉旧像素。
+ * 宿主现已把阅读态 WebView 原生背景设为不透明纸色并去掉常驻离屏层，这里只做
+ * 普通文档滚动，并把落点对齐到物理像素，避免连续亚像素位移造成文字重采样发虚。
  */
 
 let enabled = false;
@@ -59,58 +58,6 @@ const ALIGN_JUMP_THRESHOLD_PX = 48;
 const TAP_MAX_DURATION_MS = 350;
 const TAP_MAX_MOVE_PX = 15;
 const LONG_PRESS_MENU_MS = 600;
-const TRANSFORM_REBASE_PX = 2400;
-const PROGRESS_NOTIFY_MS = 250;
-
-// transform 驱动状态：engaged 时 window scrollY 冻结在 baseScrollY，
-// 正文靠 section 的 translate3d 推进；virtualOffset 始终是逻辑位置。
-let transformEl: HTMLElement | null = null;
-let transformEngaged = false;
-let baseScrollY = 0;
-let progressListener: (() => void) | null = null;
-let lastProgressNotifyAt = 0;
-
-function applyTransform(): void {
-    if (!transformEl) return;
-    const delta = virtualOffset - baseScrollY;
-    transformEl.style.transform = `translate3d(0, ${-delta}px, 0)`;
-}
-
-function engageTransform(): void {
-    if (typeof document === 'undefined') return;
-    const el = document.querySelector<HTMLElement>('section.mr-chapter');
-    if (!el) {
-        transformEngaged = false;
-        transformEl = null;
-        return;
-    }
-    transformEl = el;
-    baseScrollY = window.scrollY || 0;
-    el.style.willChange = 'transform';
-    transformEngaged = true;
-    applyTransform();
-}
-
-function clearTransformStyle(): void {
-    if (transformEl) {
-        transformEl.style.transform = '';
-        transformEl.style.willChange = '';
-    }
-    transformEl = null;
-    transformEngaged = false;
-}
-
-/** 把 transform 偏移落回真实 scrollTop（同帧完成，视觉不跳位）。 */
-function commitTransform(): void {
-    if (!transformEngaged) return;
-    window.scrollTo(0, virtualOffset);
-    clearTransformStyle();
-}
-
-/** 外部跳转/换章时释放 transform，保留宿主已设置的 scrollY 为新位置。 */
-function releaseTransform(): void {
-    clearTransformStyle();
-}
 
 function lineHeightPx(): number {
     const typography = readerStore.getState().typography;
@@ -129,6 +76,14 @@ function refreshMetrics(now: number): void {
 function isScrollModeActive(): boolean {
     const layout = readerStore.getState().layout;
     return layout.mode === 'scroll' && layout.writingMode !== 'vertical-rl';
+}
+
+/** 把滚动落点对齐到物理像素，保留亚像素时间线精度同时避免文字每帧重采样。 */
+function snapToDevicePixel(offset: number): number {
+    const dpr = typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1;
+    return Math.round(offset * dpr) / dpr;
 }
 
 function stopRaf(): void {
@@ -180,8 +135,6 @@ function setPaused(next: boolean): void {
     updateHint();
     if (paused) {
         stopRaf();
-        // 暂停后回到真实滚动，手动滑动/选区/链接都按普通页面工作。
-        commitTransform();
     }
     if (changed && enabled) {
         // 暂停时宿主自动显示顶栏/底栏菜单，恢复时隐藏；单击正文仍可恢复。
@@ -195,8 +148,8 @@ function setEnabled(next: boolean): void {
         paused = false;
         updateHint();
     }
-    // 自动滚动期间给页面加不透明背景（CSS .mr-auto-scrolling）：WebView 本身透明、
-    // 靠原生层垫底，透明图层逐帧滚动时合成器容易残影叠字，不透明后走普通图块重绘。
+    // 自动滚动期间让页面自身也保持不透明纸面，与宿主侧不透明 WebView 背景一致，
+    // 让 Chromium 图块按不透明内容光栅化。
     document.documentElement?.classList?.toggle('mr-auto-scrolling', next);
     Bridge.setAutoScrollProgressThrottle(next);
 }
@@ -217,7 +170,7 @@ function onTouchStart(e: TouchEvent): void {
     touchStartX = touch.clientX;
     touchStartY = touch.clientY;
     touchStartAt = performance.now();
-    // 按下先冻结并落回真实 scrollTop，避免 transform 与手指拖动互相抢位置。
+    // 按下先冻结自动滚动，手指拖动/滑动由 WebView 原生滚动接管。
     stopRaf();
     if (!paused) {
         const now = performance.now();
@@ -226,7 +179,6 @@ function onTouchStart(e: TouchEvent): void {
             anchorOffset + (cachedSpeedPxPerSecond * (now - anchorTime)) / 1000
         );
     }
-    commitTransform();
     clearLongPress();
     if (paused) {
         longPressTimer = setTimeout(() => {
@@ -303,7 +255,6 @@ function tick(timestamp: number): void {
     if (!enabled || paused || touchActive || awaitingChapter) return;
     if (!isScrollModeActive()) {
         // 宿主切回分页模式时静默停下，开关状态由宿主决定。
-        commitTransform();
         return;
     }
     if (timestamp - metricsCachedAt >= METRICS_REFRESH_MS) {
@@ -316,26 +267,10 @@ function tick(timestamp: number): void {
     if (timestamp - lastAlignCheckAt >= ALIGN_CHECK_MS) {
         lastAlignCheckAt = timestamp;
         const actual = window.scrollY || 0;
-        if (transformEngaged) {
-            // section 被替换（换章/重挂载）时旧 transform 已失效，重新接管新 section。
-            const current = document.querySelector<HTMLElement>('section.mr-chapter');
-            if (current !== transformEl) {
-                releaseTransform();
-                reanchor(timestamp, actual);
-                engageTransform();
-            } else if (Math.abs(actual - baseScrollY) > ALIGN_JUMP_THRESHOLD_PX) {
-                // 外部跳转（目录/搜索/进度条）改了 scrollY：以宿主位置为准重新对齐。
-                releaseTransform();
-                reanchor(timestamp, actual);
-                engageTransform();
-            }
-        } else {
-            const expected = anchorOffset + (cachedSpeedPxPerSecond * (timestamp - anchorTime)) / 1000;
-            if (Math.abs(actual - expected) > ALIGN_JUMP_THRESHOLD_PX) {
-                reanchor(timestamp, actual);
-            }
-            // section 迟到挂载时补接管 transform。
-            engageTransform();
+        const expected = anchorOffset + (cachedSpeedPxPerSecond * (timestamp - anchorTime)) / 1000;
+        if (Math.abs(actual - expected) > ALIGN_JUMP_THRESHOLD_PX) {
+            // 外部跳转（目录/搜索/进度条）改了 scrollY：以宿主位置为准重新对齐。
+            reanchor(timestamp, actual);
         }
     }
 
@@ -343,30 +278,13 @@ function tick(timestamp: number): void {
         cachedMaxOffset,
         anchorOffset + (cachedSpeedPxPerSecond * (timestamp - anchorTime)) / 1000
     );
-    if (transformEngaged) {
-        if (Math.abs(virtualOffset - baseScrollY) > TRANSFORM_REBASE_PX) {
-            // 位移过大时落回真实 scrollTop 再重新接管，合成层位移保持有界。
-            commitTransform();
-            engageTransform();
-        } else {
-            applyTransform();
-        }
-    } else {
-        window.scrollTo(0, virtualOffset);
-    }
-
-    if (progressListener && timestamp - lastProgressNotifyAt >= PROGRESS_NOTIFY_MS) {
-        // transform 期间没有 scroll 事件，主动通知宿主刷新进度/预取下一章。
-        lastProgressNotifyAt = timestamp;
-        progressListener();
-    }
+    window.scrollTo({ left: 0, top: snapToDevicePixel(virtualOffset), behavior: 'instant' });
 
     if (virtualOffset >= cachedMaxOffset - 0.5) {
         const runtime = performance.now() - chapterStartedAt;
         if (runtime >= MIN_CHAPTER_RUNTIME_MS) {
             awaitingChapter = true;
             stopRaf();
-            commitTransform();
             Bridge.onNextChapter();
             return;
         }
@@ -382,8 +300,6 @@ function start(): void {
     reanchor(now, window.scrollY || 0);
     chapterStartedAt = now;
     lastAlignCheckAt = now;
-    lastProgressNotifyAt = now;
-    engageTransform();
     rafId = requestAnimationFrame(tick);
 }
 
@@ -414,7 +330,6 @@ export function setAutoScroll(nextEnabled: boolean, nextSpeedLinesPerMinute: num
     } else {
         awaitingChapter = false;
         stopRaf();
-        commitTransform();
     }
 }
 
@@ -423,15 +338,11 @@ export function notifyAutoScrollChapterReady(): void {
     if (!enabled || paused) return;
     if (awaitingChapter) {
         awaitingChapter = false;
-        // 新章 section 已替换，旧 transform 失效，先释放再从章首接管。
-        releaseTransform();
         const now = performance.now();
         refreshMetrics(now);
         reanchor(now, window.scrollY || 0);
         chapterStartedAt = now;
         lastAlignCheckAt = now;
-        lastProgressNotifyAt = now;
-        engageTransform();
         if (!rafId) rafId = requestAnimationFrame(tick);
     } else if (!rafId) {
         start();
@@ -445,14 +356,4 @@ export function isAutoScrollEnabled(): boolean {
 
 export function isAutoScrollPaused(): boolean {
     return enabled && paused;
-}
-
-/** transform 驱动期间的逻辑偏移；未接管时返回 null，调用方回退到 scrollY。 */
-export function getAutoScrollVirtualOffset(): number | null {
-    return enabled && !paused && transformEngaged ? virtualOffset : null;
-}
-
-/** Stage 注册进度刷新回调：transform 期间无 scroll 事件，由 tick 节流通知。 */
-export function setAutoScrollProgressListener(listener: (() => void) | null): void {
-    progressListener = listener;
 }

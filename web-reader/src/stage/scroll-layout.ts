@@ -30,7 +30,7 @@ import {
     type VisibleBlock
 } from '../utils';
 import { unwrapMultiImagePages } from './multi-image';
-import { isAutoScrollEnabled, isAutoScrollPaused, getAutoScrollVirtualOffset } from '../auto-scroll';
+import { isAutoScrollEnabled, isAutoScrollPaused } from '../auto-scroll';
 
 export { mergeLineIntervals, type LineInterval } from './read-zone-dimmer';
 
@@ -250,8 +250,7 @@ export class ScrollLayout extends BaseLayoutEngine {
 
     private readLogicalOffset(): number {
         if (isVerticalWriting()) return getRtlScrollOffset();
-        // 自动滚动 transform 驱动期间 scrollY 冻结，逻辑位置以虚拟偏移为准。
-        return getAutoScrollVirtualOffset() ?? getScrollY();
+        return getScrollY();
     }
 
     private scrollToLogicalOffsetInstant(offset: number): void {
