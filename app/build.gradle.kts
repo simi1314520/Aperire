@@ -73,6 +73,8 @@ android {
             ?: ""
     ).trim()
 
+    val exactDebugVersionName = providers.gradleProperty("aperireExactDebugVersionName").orNull == "true"
+
     defaultConfig {
         applicationId = "com.dollchestra.aperire"
         minSdk = 31
@@ -175,7 +177,7 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
-            versionNameSuffix = "-debug"
+            versionNameSuffix = if (exactDebugVersionName) "" else "-debug"
             manifestPlaceholders["appName"] = "Aperire Debug"
             manifestPlaceholders["oneDriveAuthScheme"] = "aperire-debug"
             manifestPlaceholders["googleAuthScheme"] = googleAuthSchemeFor(googleDebugOAuthClientId, "debug")

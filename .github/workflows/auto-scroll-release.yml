@@ -1,0 +1,141 @@
+name: Auto Scroll Debug Release
+
+on:
+  push:
+    branches:
+      - auto-scroll
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-scroll-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & Publish Auto Scroll Debug APK
+    if: github.repository == 'simi1314520/Aperire'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Android & Gradle environment
+        uses: ./.github/actions/setup-android-env
+        with:
+          setup-bun: "true"
+          cache-read-only: "true"
+
+      - name: Install web-reader dependencies
+        run: bun install --cwd web-reader --frozen-lockfile
+
+      - name: Build debug APK
+        env:
+          VERSION_CODE: "2"
+          VERSION_NAME: "0.1.5-seamless"
+        run: |
+          ./gradlew assembleDebug \
+            -PaperireVersionCode="$VERSION_CODE" \
+            -PaperireVersionName="$VERSION_NAME" \
+            -PaperireExactDebugVersionName=true \
+            --stacktrace
+
+      - name: Verify APK metadata & shared debug signature
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK"
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS_DIR="$(find "${SDK_DIR}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          AAPT2="${BUILD_TOOLS_DIR}/aapt2"
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+          test -x "$AAPT2"
+          test -x "$APKSIGNER"
+
+          BADGING="$("$AAPT2" dump badging "$APK")"
+          printf '%s\n' "$BADGING" | head -n 6
+          printf '%s\n' "$BADGING" | grep -Fq "package: name='com.dollchestra.aperire.debug' versionCode='2' versionName='0.1.5-seamless'"
+
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
+
+          EXPECTED_SHA256="$(keytool -list -v -keystore keystore/debug.keystore -storepass android -alias androiddebugkey 2>/dev/null | tr -d '\r' | sed -n 's/^[[:space:]]*SHA256:[[:space:]]*//p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          ACTUAL_SHA256="$("$APKSIGNER" verify --print-certs "$APK" | tr -d '\r' | sed -n 's/.*SHA-256 digest:[[:space:]]*//p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          echo "Expected keystore certificate SHA-256: ${EXPECTED_SHA256}"
+          echo "APK signer certificate SHA-256: ${ACTUAL_SHA256}"
+          if [ -z "$EXPECTED_SHA256" ] || [ -z "$ACTUAL_SHA256" ] || [ "$EXPECTED_SHA256" != "$ACTUAL_SHA256" ]; then
+            echo "APK is not signed with keystore/debug.keystore" >&2
+            exit 1
+          fi
+
+          mkdir -p release-dist
+          APK_NAME="aperire-auto-scroll-v2-debug.apk"
+          cp "$APK" "release-dist/${APK_NAME}"
+          (
+            cd release-dist
+            sha256sum "${APK_NAME}" > SHA256SUMS.txt
+          )
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=$(sha256sum "release-dist/${APK_NAME}" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          ls -lh "release-dist/${APK_NAME}"
+
+      - name: Prepare release notes
+        shell: bash
+        env:
+          APK_NAME: ${{ steps.verify.outputs.apk_name }}
+          APK_SHA256: ${{ steps.verify.outputs.apk_sha256 }}
+        run: |
+          cat > release-dist/RELEASE_NOTES.md <<EOF
+          基于 sayakaho/Aperire（GPLv3）的修改版：连续平滑自动滚动阅读，v2 实现滚动模式无缝跨章，章末自动衔接下一章继续滚动。
+
+          - versionName: 0.1.5-seamless
+          - versionCode: 2
+          - 包名: com.dollchestra.aperire.debug（使用仓库共享 debug keystore 签名，可覆盖安装同签名 debug 版）
+          - 源码分支: auto-scroll
+          - 提交: ${GITHUB_SHA}
+          - APK: ${APK_NAME}
+          - SHA-256: ${APK_SHA256}
+
+          Android 12+；数据与官方版独立，书需重新导入。
+          EOF
+          cat release-dist/RELEASE_NOTES.md
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK_NAME: ${{ steps.verify.outputs.apk_name }}
+        run: |
+          set -euo pipefail
+          TAG="auto-scroll-v2"
+          TITLE="Aperire 自动滚动版 v2（无缝跨章）"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "release-dist/${APK_NAME}" \
+              "release-dist/SHA256SUMS.txt" \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+            gh release edit "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TITLE" \
+              --notes-file release-dist/RELEASE_NOTES.md
+          else
+            gh release create "$TAG" \
+              "release-dist/${APK_NAME}" \
+              "release-dist/SHA256SUMS.txt" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes-file release-dist/RELEASE_NOTES.md
+          fi
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${APK_NAME}"
+          echo "Download URL: ${DOWNLOAD_URL}" >> "$GITHUB_STEP_SUMMARY"
