@@ -287,4 +287,30 @@ class WebBridgeHandlerTest {
         assertEquals(2, sel.anchor?.blockIndex)
         assertEquals("Hello World", sel.anchor?.textExact)
     }
+
+    @Test
+    fun testChapterActivatedAndAutoScrollFinishedEvents() {
+        var receivedEvent: ReaderOutboundEvent? = null
+        val handler = WebBridgeHandler(
+            onEvent = { receivedEvent = it },
+            dispatchToMain = { it() }
+        )
+
+        handler.onNativeEvent(
+            type = "CHAPTER_ACTIVATED",
+            payloadJson = """{"chapterIndex":4}"""
+        )
+        assertTrue(receivedEvent is ReaderOutboundEvent.ChapterActivated)
+        assertEquals(4, (receivedEvent as ReaderOutboundEvent.ChapterActivated).chapterIndex)
+
+        handler.onNativeEvent(type = "AUTO_SCROLL_FINISHED", payloadJson = "")
+        assertSame(ReaderOutboundEvent.AutoScrollFinished, receivedEvent)
+
+        receivedEvent = null
+        handler.onNativeEvent(
+            type = "CHAPTER_ACTIVATED",
+            payloadJson = """{"chapterIndex":-1}"""
+        )
+        org.junit.Assert.assertNull(receivedEvent)
+    }
 }

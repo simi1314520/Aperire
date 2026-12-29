@@ -110,6 +110,30 @@ class BookAssetProvider(
         }
     }
 
+    fun preloadNextChapterAsync(
+        scope: CoroutineScope,
+        centerChapterIndex: Int = 0
+    ): Job {
+        return scope.launch(Dispatchers.IO) {
+            if (!isActive || isClosed.get()) return@launch
+            val chapters = chaptersProvider()
+            if (chapters.isEmpty()) return@launch
+            val nextIndex = centerChapterIndex + 1
+            if (nextIndex !in chapters.indices) return@launch
+
+            if (isOnlineStreamingBook) {
+                preloadNextOnlineChapter(chapters, centerChapterIndex)
+                return@launch
+            }
+
+            if (BookFormat.isArchiveFormat(book.format)) {
+                preloadArchiveWindow(chapters, listOf(nextIndex))
+            } else if (book.format.equals("txt", ignoreCase = true)) {
+                preloadTxtWindow(chapters, listOf(nextIndex))
+            }
+        }
+    }
+
     private suspend fun preloadNextOnlineChapter(
         chapters: List<Chapter>,
         centerChapterIndex: Int,

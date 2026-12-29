@@ -1305,6 +1305,23 @@ class ReaderViewModel(
         flushPendingAutoScrollUiProgress()
     }
 
+    fun onChapterActivatedFromWeb(chapterIndex: Int) {
+        val state = _uiState.value
+        if (state.chapters.isNotEmpty() && chapterIndex !in state.chapters.indices) return
+        if (state.navigationPhase !is ReaderNavigationPhase.Idle) return
+        if (state.currentChapterIndex == chapterIndex && state.chapterLoadStatus is ReaderChapterLoadStatus.Idle) return
+        pendingAutoScrollUiProgress = null
+        updateSessionChapter(chapterIndex)
+        _uiState.update { current ->
+            if (current.navigationPhase !is ReaderNavigationPhase.Idle) return@update current
+            current.copy(
+                currentChapterIndex = chapterIndex,
+                navigationPhase = ReaderNavigationPhase.Idle(confirmedChapterIndex = chapterIndex),
+                chapterLoadStatus = ReaderChapterLoadStatus.Idle
+            )
+        }
+    }
+
     private fun flushPendingAutoScrollUiProgress(at: Long = clockMillis()) {
         pendingAutoScrollWordsPerMinute?.let { wpm ->
             pendingAutoScrollWordsPerMinute = null

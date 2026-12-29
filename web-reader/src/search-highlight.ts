@@ -198,82 +198,85 @@ export function buildBlockTextModel(
     };
 }
 
-function selectActiveMatch(
-    matches: FoundMatch[],
-    chapterIndex: number,
-    target: SearchHighlightTarget
-): FoundMatch | null {
-    if (matches.length === 0 || target.activeChapterIndex !== chapterIndex) {
-        return null;
-    }
+export interface SearchHighlightSection {
+    section: HTMLElement;
+    chapterIndex: number;
+    blocks?: readonly HTMLElement[];
+}
 
-    const byBlockAndOcc = matches.find(
+function selectActiveMatchForSections(
+    matches: Array<FoundMatch & { chapterIndex: number }>,
+    target: SearchHighlightTarget
+): (FoundMatch & { chapterIndex: number }) | null {
+    const chapterMatches = matches.filter((m) => m.chapterIndex === target.activeChapterIndex);
+    if (chapterMatches.length === 0) return null;
+    const byBlockAndOcc = chapterMatches.find(
         (m) => m.blockIndex === target.activeBlockIndex && m.occurrenceInBlock === target.activeOccurrenceInBlock
     );
     if (byBlockAndOcc) return byBlockAndOcc;
-
     if (target.activeOccurrenceInChapter >= 0) {
-        const byChapterOcc = matches.find((m) => m.occurrenceInChapter === target.activeOccurrenceInChapter);
+        const byChapterOcc = chapterMatches.find((m) => m.occurrenceInChapter === target.activeOccurrenceInChapter);
         if (byChapterOcc) return byChapterOcc;
     }
-
-    return matches.find((m) => m.blockIndex === target.activeBlockIndex) ?? null;
+    return chapterMatches.find((m) => m.blockIndex === target.activeBlockIndex) ?? null;
 }
 
-export function applySearchHighlightsToSection(
-    section: HTMLElement | null | undefined,
-    chapterIndex: number,
-    target: SearchHighlightTarget | null | undefined,
-    cachedBlocks?: readonly HTMLElement[]
+export function applySearchHighlightsToSections(
+    sections: readonly SearchHighlightSection[],
+    target: SearchHighlightTarget | null | undefined
 ): SearchHighlightResult {
     clearSearchHighlights();
 
-    if (!section || !target || !supportsCustomHighlightApi()) {
+    if (!target || !supportsCustomHighlightApi()) {
         return { totalMatches: 0, activeAnchor: null };
     }
     const query = target.query.trim();
     if (!query) return { totalMatches: 0, activeAnchor: null };
 
-    const blocks = cachedBlocks && cachedBlocks.length > 0
-        ? cachedBlocks
-        : (typeof section.querySelectorAll === 'function'
-            ? Array.from(section.querySelectorAll<HTMLElement>(BLOCK_SELECTOR))
-            : []);
-    if (blocks.length === 0) return { totalMatches: 0, activeAnchor: null };
-
-    const blockSet = new Set(blocks);
     const lowerQuery = query.toLowerCase();
     const prefilterTokens = lowerQuery.split(/\s+/).filter(Boolean);
-    const matches: FoundMatch[] = [];
-    let occurrenceInChapter = 0;
+    const matches: Array<FoundMatch & { chapterIndex: number }> = [];
 
-    for (let blockIndex = 0; blockIndex < blocks.length; blockIndex++) {
-        const model = buildBlockTextModel(blocks[blockIndex], blockSet, prefilterTokens);
-        if (!model) continue;
+    for (const entry of sections) {
+        if (!entry.section) continue;
+        const blocks = entry.blocks && entry.blocks.length > 0
+            ? entry.blocks
+            : (typeof entry.section.querySelectorAll === 'function'
+                ? Array.from(entry.section.querySelectorAll<HTMLElement>(BLOCK_SELECTOR))
+                : []);
+        if (blocks.length === 0) continue;
 
-        const lowerText = model.normalized.toLowerCase();
-        let searchFrom = 0;
-        let occurrenceInBlock = 0;
+        const blockSet = new Set(blocks);
+        let occurrenceInChapter = 0;
+        for (let blockIndex = 0; blockIndex < blocks.length; blockIndex++) {
+            const model = buildBlockTextModel(blocks[blockIndex], blockSet, prefilterTokens);
+            if (!model) continue;
 
-        while (searchFrom <= lowerText.length - lowerQuery.length) {
-            const found = lowerText.indexOf(lowerQuery, searchFrom);
-            if (found < 0) break;
-            const range = model.locateRange(found, found + lowerQuery.length);
-            if (range) {
-                matches.push({
-                    blockIndex,
-                    occurrenceInBlock: occurrenceInBlock++,
-                    occurrenceInChapter: occurrenceInChapter++,
-                    range
-                });
+            const lowerText = model.normalized.toLowerCase();
+            let searchFrom = 0;
+            let occurrenceInBlock = 0;
+
+            while (searchFrom <= lowerText.length - lowerQuery.length) {
+                const found = lowerText.indexOf(lowerQuery, searchFrom);
+                if (found < 0) break;
+                const range = model.locateRange(found, found + lowerQuery.length);
+                if (range) {
+                    matches.push({
+                        chapterIndex: entry.chapterIndex,
+                        blockIndex,
+                        occurrenceInBlock: occurrenceInBlock++,
+                        occurrenceInChapter: occurrenceInChapter++,
+                        range
+                    });
+                }
+                searchFrom = found + lowerQuery.length;
             }
-            searchFrom = found + lowerQuery.length;
         }
     }
 
     if (matches.length === 0) return { totalMatches: 0, activeAnchor: null };
 
-    const activeMatch = selectActiveMatch(matches, chapterIndex, target);
+    const activeMatch = selectActiveMatchForSections(matches, target);
     const otherRanges = matches.filter((m) => m !== activeMatch).map((m) => m.range);
     if (otherRanges.length > 0) {
         CSS.highlights.set(HIGHLIGHT_HIT_NAME, new Highlight(...otherRanges));
@@ -288,4 +291,20 @@ export function applySearchHighlightsToSection(
             ? { blockIndex: activeMatch.blockIndex, getClientRect: () => getElementFirstRect(activeMatch.range) }
             : null
     };
+}
+
+export function applySearchHighlightsToSection(
+    section: HTMLElement | null | undefined,
+    chapterIndex: number,
+    target: SearchHighlightTarget | null | undefined,
+    cachedBlocks?: readonly HTMLElement[]
+): SearchHighlightResult {
+    if (!section) {
+        clearSearchHighlights();
+        return { totalMatches: 0, activeAnchor: null };
+    }
+    return applySearchHighlightsToSections(
+        [{ section, chapterIndex, blocks: cachedBlocks }],
+        target
+    );
 }

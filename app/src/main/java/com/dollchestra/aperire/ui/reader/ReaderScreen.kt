@@ -529,6 +529,9 @@ fun ReaderScreen(
                                 viewModel.switchChapter(uiState.currentChapterIndex + 1, isJump = false)
                             }
                         },
+                        onChapterActivated = { chapterIndex ->
+                            viewModel.onChapterActivatedFromWeb(chapterIndex)
+                        },
                         onAutoScrollPaused = { viewModel.setAutoScrollEnabled(false) },
                         onAutoScrollPauseState = { paused ->
                             viewModel.onAutoScrollPausedFromWeb(paused)
@@ -542,6 +545,7 @@ fun ReaderScreen(
                                 else -> chromeMode
                             }
                         },
+                        onAutoScrollFinished = { viewModel.setAutoScrollEnabled(false) },
                         prevBook = adjacentBooksState.prevBook,
                         nextBook = adjacentBooksState.nextBook,
                         onPrevBook = {

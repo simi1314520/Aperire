@@ -202,8 +202,10 @@ class WebBridgeHandler(
         const val EVENT_IMAGE_LONG_PRESS = "IMAGE_LONG_PRESS"
         const val EVENT_PREV_CHAPTER = "PREV_CHAPTER"
         const val EVENT_NEXT_CHAPTER = "NEXT_CHAPTER"
+        const val EVENT_CHAPTER_ACTIVATED = "CHAPTER_ACTIVATED"
         const val EVENT_AUTO_SCROLL_PAUSED = "AUTO_SCROLL_PAUSED"
         const val EVENT_AUTO_SCROLL_PAUSE_STATE = "AUTO_SCROLL_PAUSE_STATE"
+        const val EVENT_AUTO_SCROLL_FINISHED = "AUTO_SCROLL_FINISHED"
         const val EVENT_HAPTIC = "HAPTIC"
         const val EVENT_ERROR = "ERROR"
 
@@ -254,10 +256,16 @@ class WebBridgeHandler(
                 }
                 EVENT_PREV_CHAPTER -> ReaderOutboundEvent.PrevChapter
                 EVENT_NEXT_CHAPTER -> ReaderOutboundEvent.NextChapter
+                EVENT_CHAPTER_ACTIVATED -> {
+                    val activated = ReaderJson.decodeFromString<ReaderOutboundEvent.ChapterActivated>(safeJsonStr)
+                    require(activated.chapterIndex >= 0) { "CHAPTER_ACTIVATED chapterIndex cannot be negative: ${activated.chapterIndex}" }
+                    activated
+                }
                 EVENT_AUTO_SCROLL_PAUSED -> ReaderOutboundEvent.AutoScrollPaused
                 EVENT_AUTO_SCROLL_PAUSE_STATE -> {
                     ReaderJson.decodeFromString<ReaderOutboundEvent.AutoScrollPauseState>(safeJsonStr)
                 }
+                EVENT_AUTO_SCROLL_FINISHED -> ReaderOutboundEvent.AutoScrollFinished
                 EVENT_HAPTIC -> ReaderJson.decodeFromString<ReaderOutboundEvent.Haptic>(safeJsonStr)
                 EVENT_ERROR -> ReaderJson.decodeFromString<ReaderOutboundEvent.Error>(safeJsonStr)
                 else -> ReaderOutboundEvent.UnknownEvent(rawType)

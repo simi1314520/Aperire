@@ -64,6 +64,8 @@ class WebEngineControllerTest {
         onImageLongPress: ((ReaderOutboundEvent.ImageLongPress) -> Unit)? = null,
         onPrevChapter: () -> Unit = {},
         onNextChapter: () -> Unit = {},
+        onChapterActivated: ((Int) -> Unit)? = null,
+        onAutoScrollFinished: (() -> Unit)? = null,
         onHaptic: (String) -> Unit = {},
         onTextSelectionChanged: ((ReaderOutboundEvent.TextSelectionChanged) -> Unit)? = null
     ): WebEngineController {
@@ -77,6 +79,8 @@ class WebEngineControllerTest {
             onImageLongPress = onImageLongPress,
             onPrevChapter = onPrevChapter,
             onNextChapter = onNextChapter,
+            onChapterActivated = onChapterActivated,
+            onAutoScrollFinished = onAutoScrollFinished,
             onProgressUpdate = onProgressUpdate ?: { _, _, _, _, _, _, _ -> },
             onNavigationAck = onNavigationAck,
             onTextSelectionChanged = onTextSelectionChanged
@@ -133,6 +137,28 @@ class WebEngineControllerTest {
         assertTrue(ackSuccess)
         val ready = controller.currentPhase as WebEnginePhase.Ready
         assertEquals(3, ready.activeChapterIndex)
+    }
+
+    @Test
+    fun testChapterActivatedAndAutoScrollFinishedRouting() {
+        var activatedChapter = -1
+        var finishedCount = 0
+        val controller = createTestController(
+            onChapterActivated = { activatedChapter = it },
+            onAutoScrollFinished = { finishedCount += 1 }
+        )
+        val transport = RecordingTransport()
+        val chapters = sampleChapters()
+        bootToReady(controller, transport, chapters[1], chapters)
+
+        controller.handleOutboundEvent(ReaderOutboundEvent.ChapterActivated(chapterIndex = 2))
+
+        assertEquals(2, activatedChapter)
+        val ready = controller.currentPhase as WebEnginePhase.Ready
+        assertEquals(2, ready.activeChapterIndex)
+
+        controller.handleOutboundEvent(ReaderOutboundEvent.AutoScrollFinished)
+        assertEquals(1, finishedCount)
     }
 
     @Test

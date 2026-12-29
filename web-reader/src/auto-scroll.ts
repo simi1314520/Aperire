@@ -5,7 +5,8 @@ import { readerStore } from './store';
  * 自动滚动阅读：requestAnimationFrame 帧同步、绝对时间线推进、真实文档滚动。
  * 位置由锚点（时刻+偏移）按速度直接算出，不逐帧累加 dt，
  * 掉帧后下一帧自动补齐到正确位置，不会一顿一顿地追赶。
- * 章末发出 NEXT_CHAPTER，由宿主切到下一章；新章就绪（notifyChapterReady）后继续滚。
+ * 章末优先由 Stage 追加下一章并无缝续滚；仅当 Stage 未接管（无 endCallback）时才发出 NEXT_CHAPTER，
+ * 由宿主切到下一章并在新章就绪（notifyChapterReady）后继续滚。
  *
  * 交互：自动阅读开启（armed）期间单击正文暂停、再单击恢复，宿主开关保持开启；
  * 手指按下先冻结滚动，拖动/滑动松手后保持暂停、停在用户位置，之后单击才恢复；
@@ -20,7 +21,7 @@ import { readerStore } from './store';
  *   导致的步长抖动与“停一帧再跳一步”；复用 options 对象避免每帧分配。
  * - 进度回调延迟到下一宏任务（setTimeout 0），不占用 rAF、scrollTo 与当帧提交路径；
  *   暂停/关闭/章末时同步立即补报，保证宿主拿到最终位置。
- * - 自动滚动期间 Stage 会暂停邻章预取/预解析，暂停或关闭后恢复。
+ * - 自动滚动期间 Stage 按 2 屏/20 秒阈值预加载下一章，暂停或关闭后恢复完整邻章预取。
  *
  * 渲染：不再接管/transform 页面，也不冻结真实滚动。残影的根因在宿主侧：
  * WebView 被 setBackgroundColor(TRANSPARENT) 置为透明合成，且外层常驻
@@ -33,6 +34,7 @@ import { readerStore } from './store';
 
 let enabled = false;
 let paused = false;
+let finished = false;
 let speedLinesPerMinute = 40;
 let rafId = 0;
 let awaitingChapter = false;
@@ -79,6 +81,8 @@ const activityListeners = new Set<AutoScrollActivityListener>();
 let lastNotifiedArmed = false;
 
 let progressCallback: ((immediate?: boolean) => void) | null = null;
+let tickCallback: ((offset: number) => void) | null = null;
+let endCallback: (() => void) | null = null;
 
 /** StageManager 注入：按节流节奏上报当前章进度（不再依赖 scroll 事件）。 */
 export function setAutoScrollProgressCallback(callback: ((immediate?: boolean) => void) | null): void {
@@ -86,7 +90,17 @@ export function setAutoScrollProgressCallback(callback: ((immediate?: boolean) =
     if (!callback) clearScheduledProgressReport();
 }
 
-/** 订阅自动滚动 armed 状态（开启且未暂停）；用于滚动期间暂停邻章预取、暂停后恢复。 */
+/** StageManager 注入：每帧推进后以时间线偏移回调，用于无布局读的跨章激活与预加载判定。 */
+export function setAutoScrollTickCallback(callback: ((offset: number) => void) | null): void {
+    tickCallback = callback;
+}
+
+/** StageManager 注入：滚动到达当前文档末尾时回调，由 Stage 决定续章、暂停重试或全书结束。 */
+export function setAutoScrollEndCallback(callback: (() => void) | null): void {
+    endCallback = callback;
+}
+
+/** 订阅自动滚动 armed 状态（开启且未暂停）；用于暂停/关闭后恢复完整邻章预取。 */
 export function subscribeAutoScrollActivity(listener: AutoScrollActivityListener): () => void {
     activityListeners.add(listener);
     return () => {
@@ -107,6 +121,63 @@ export function isAutoScrollDriving(): boolean {
 /** 当前时间线偏移（CSS px），供 Stage 计算进度且不读取 scrollY/布局。 */
 export function getAutoScrollOffset(): number {
     return virtualOffset;
+}
+
+/** 当前自动滚动速度（CSS px/s），供跨章预加载按“剩余约 20 秒”判定。 */
+export function getAutoScrollSpeedPxPerSecond(): number {
+    if (cachedSpeedPxPerSecond > 0) return cachedSpeedPxPerSecond;
+    const lh = cachedLineHeightPx > 0 ? cachedLineHeightPx : lineHeightPx();
+    return (speedLinesPerMinute * lh) / 60;
+}
+
+/** 章节回收/前插后文档坐标整体平移：同步平移时间线锚点，保持画面与速度连续。 */
+export function shiftAutoScrollOffset(delta: number): void {
+    if (!Number.isFinite(delta) || delta === 0) return;
+    anchorOffset += delta;
+    virtualOffset += delta;
+    lastAppliedOffset = Number.NaN;
+}
+
+/**
+ * 下一章已追加到文档末尾：刷新 metrics 并解除章末等待。
+ * 不重置到章首、不重新从 scrollY 起算；若曾停在旧文档末尾，则从冻结偏移继续。
+ */
+export function notifyAutoScrollContentExtended(): void {
+    metricsDirty = true;
+    if (!enabled || paused || touchActive) return;
+    if (awaitingChapter) {
+        const now = performance.now();
+        reanchor(now, virtualOffset);
+        awaitingChapter = false;
+        if (!rafId) rafId = requestAnimationFrame(tick);
+    }
+}
+
+/** 下一章加载失败：停在章末并暂停，等待宿主/页面重试入口。 */
+export function pauseAutoScrollForChapterError(): void {
+    if (!enabled) return;
+    awaitingChapter = false;
+    setPaused(true);
+}
+
+/** 重试成功后从当前停留位置恢复自动滚动。 */
+export function resumeAutoScrollAfterError(): void {
+    if (!enabled || !paused) return;
+    setPaused(false);
+    start();
+}
+
+/** 最后一章滚完：正常停止并通知宿主关闭自动滚动开关。 */
+export function finishAutoScrollAtEnd(): void {
+    if (!enabled) return;
+    awaitingChapter = false;
+    finished = true;
+    paused = true;
+    stopRaf();
+    clearScheduledProgressReport();
+    updateHint();
+    syncActivityListeners();
+    Bridge.onAutoScrollFinished();
 }
 
 /** 窗口/字体/内容尺寸变化后标记 metrics 失效，下一帧或下次开始时刷新一次。 */
@@ -195,14 +266,15 @@ function notifyProgressNow(): void {
 
 function updateHint(): void {
     if (typeof document === 'undefined') return;
-    if (!enabled || !paused) {
+    if (!enabled || (!paused && !finished)) {
         hintEl?.remove();
         hintEl = null;
         return;
     }
+    const hintText = finished ? '已到全书末尾' : '已暂停 · 点一下继续';
     if (!hintEl) {
         hintEl = document.createElement('div');
-        hintEl.textContent = '已暂停 · 点一下继续';
+        hintEl.textContent = hintText;
         hintEl.style.cssText = [
             'position:fixed',
             'left:50%',
@@ -219,10 +291,13 @@ function updateHint(): void {
             'white-space:nowrap'
         ].join(';');
         document.body?.appendChild(hintEl);
+    } else if (hintEl.textContent !== hintText) {
+        hintEl.textContent = hintText;
     }
 }
 
 function setPaused(next: boolean): void {
+    if (finished && next) return;
     const changed = paused !== next;
     paused = next;
     updateHint();
@@ -243,6 +318,7 @@ function setEnabled(next: boolean): void {
     enabled = next;
     if (!next) {
         paused = false;
+        finished = false;
         updateHint();
     }
     if (next) {
@@ -272,7 +348,11 @@ function clearLongPress(): void {
 }
 
 function onTouchStart(e: TouchEvent): void {
-    if (!enabled || e.touches.length !== 1) return;
+    if (!enabled || finished || e.touches.length !== 1) return;
+    const target = e.target as Element | null;
+    if (target && typeof target.closest === 'function' && target.closest('[data-mr-retry-banner]')) {
+        return;
+    }
     const touch = e.touches[0];
     touchActive = true;
     touchMoved = false;
@@ -314,7 +394,7 @@ function onTouchMove(e: TouchEvent): void {
 }
 
 function onTouchEnd(e: TouchEvent): void {
-    if (!enabled || !touchActive) return;
+    if (!enabled || finished || !touchActive) return;
     touchActive = false;
     clearLongPress();
     if (longPressFired) {
@@ -363,7 +443,7 @@ function ensureListeners(): void {
 
 function tick(timestamp: number): void {
     rafId = 0;
-    if (!enabled || paused || touchActive || awaitingChapter) return;
+    if (!enabled || paused || finished || touchActive || awaitingChapter) return;
     if (!isScrollModeActive()) {
         // 宿主切回分页模式时静默停下，开关状态由宿主决定。
         return;
@@ -399,6 +479,9 @@ function tick(timestamp: number): void {
         window.scrollTo(scrollToOptions);
     }
 
+    // 跨章激活与预加载判定：只做缓存边界算术，不读布局。
+    tickCallback?.(virtualOffset);
+
     // 进度回传交给时间线统一节流，避免 scroll 事件每帧调度额外 rAF / 宿主重组。
     if (timestamp - lastProgressAt >= AUTO_SCROLL_PROGRESS_INTERVAL_MS) {
         lastProgressAt = timestamp;
@@ -406,6 +489,15 @@ function tick(timestamp: number): void {
     }
 
     if (virtualOffset >= cachedMaxOffset - 0.5) {
+        if (endCallback) {
+            // 冻结时间线在文档末尾，等待 Stage 追加下一章或判定全书结束。
+            reanchor(timestamp, virtualOffset);
+            awaitingChapter = true;
+            stopRaf();
+            notifyProgressNow();
+            endCallback();
+            return;
+        }
         const runtime = performance.now() - chapterStartedAt;
         if (runtime >= MIN_CHAPTER_RUNTIME_MS) {
             awaitingChapter = true;
@@ -420,7 +512,7 @@ function tick(timestamp: number): void {
 
 function start(): void {
     ensureListeners();
-    if (rafId || awaitingChapter || paused || touchActive) return;
+    if (rafId || awaitingChapter || paused || finished || touchActive) return;
     const now = performance.now();
     refreshMetrics();
     reanchor(now, window.scrollY || 0);
@@ -449,16 +541,19 @@ export function setAutoScroll(nextEnabled: boolean, nextSpeedLinesPerMinute: num
         }
     }
     if (nextEnabled === enabled) {
-        if (enabled && !paused && !rafId && !awaitingChapter) start();
+        if (enabled && !paused && !finished && !rafId && !awaitingChapter) start();
         return;
     }
     if (nextEnabled) {
         paused = false;
+        finished = false;
+        awaitingChapter = false;
         updateHint();
         setEnabled(true);
         start();
     } else {
         awaitingChapter = false;
+        finished = false;
         stopRaf();
         setEnabled(false);
     }

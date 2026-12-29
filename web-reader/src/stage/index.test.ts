@@ -3,6 +3,7 @@ import { StageManager } from './index';
 import { _resetInboundBridgeForTesting } from '../bridge';
 import { DEFAULT_READER_STATE, readerStore, setMetadata } from '../store';
 import { clearSelection, isSelectionActive, syncSelectionCoordinates } from '../selection';
+import { isAutoScrollEnabled, isAutoScrollPaused, setAutoScroll } from '../auto-scroll';
 import type { ChapterBundlePayload } from '../types';
 
 interface PendingImageHandle {
@@ -58,16 +59,19 @@ class TestStageHarness {
     readonly headElements: MockElement[] = [];
     readonly rafQueue = new Map<number, FrameRequestCallback>();
     readonly windowListeners = new Map<string, Set<() => void>>();
+    readonly sectionHeights = new Map<number, number>();
 
     currentHref = 'https://book.epub.local/init.xhtml';
     scrollX = 0;
     scrollY = 0;
+    now = 0;
+    scrollHeightReads = 0;
     selectionText = '';
     selectionCollapsed = true;
     selectionRangeCount = 0;
     removeAllRangesCalls = 0;
     private nextRafId = 1;
-    private bodyEl!: MockElement;
+    bodyEl!: MockElement;
     private headEl!: MockElement;
     private docEl!: MockElement;
 
@@ -121,8 +125,14 @@ class TestStageHarness {
             if (selector === 'image') {
                 return el.tagName === 'IMAGE';
             }
+            if (selector === 'p') {
+                return el.tagName === 'P';
+            }
             if (selector.includes('p, h1')) {
                 return el.tagName === 'P';
+            }
+            if (selector === 'p, div') {
+                return el.tagName === 'P' || el.tagName === 'DIV';
             }
             if (selector === 'link[data-mr-chapter-css="true"]') {
                 return el.tagName === 'LINK' && el.getAttribute('data-mr-chapter-css') === 'true';
@@ -177,6 +187,7 @@ class TestStageHarness {
                     el.children.push(child);
                     if (el === self.bodyEl && child.tagName === 'SECTION' && child.classList.contains('mr-chapter')) {
                         self.sections.push(child);
+                        self.applySectionLayout(child);
                     }
                     if (el === self.headEl) {
                         self.headElements.push(child);
@@ -190,6 +201,12 @@ class TestStageHarness {
                         el.children.splice(idx, 0, newChild);
                     } else {
                         el.children.push(newChild);
+                    }
+                    if (el === self.bodyEl && newChild.tagName === 'SECTION' && newChild.classList.contains('mr-chapter')) {
+                        const secIdx = refChild ? self.sections.indexOf(refChild) : -1;
+                        if (secIdx >= 0) self.sections.splice(secIdx, 0, newChild);
+                        else self.sections.push(newChild);
+                        self.applySectionLayout(newChild);
                     }
                     if (el === self.headEl) {
                         const headIdx = refChild ? self.headElements.indexOf(refChild) : -1;
@@ -341,6 +358,24 @@ class TestStageHarness {
         this.docEl = makeElement('html');
         this.docEl.appendChild(this.headEl);
         this.docEl.appendChild(this.bodyEl);
+        Object.defineProperty(this.docEl, 'scrollHeight', {
+            get: () => {
+                self.scrollHeightReads += 1;
+                return self.sections.reduce((sum, sec) => sum + (sec.offsetHeight || 0), 0);
+            }
+        });
+        Object.defineProperty(this.bodyEl, 'scrollHeight', {
+            get: () => {
+                self.scrollHeightReads += 1;
+                return self.sections.reduce((sum, sec) => sum + (sec.offsetHeight || 0), 0);
+            }
+        });
+        Object.defineProperty(this.docEl, 'scrollWidth', {
+            get: () => self.sections.reduce((sum, sec) => sum + (sec.scrollWidth || 0), 0)
+        });
+        Object.defineProperty(this.bodyEl, 'scrollWidth', {
+            get: () => self.sections.reduce((sum, sec) => sum + (sec.scrollWidth || 0), 0)
+        });
 
         (globalThis as any).Element = class Element {};
         (globalThis as any).HTMLImageElement = class HTMLImageElement extends (globalThis as any).Element {};
@@ -439,6 +474,64 @@ class TestStageHarness {
                 self.cancelledRafIds.push(id);
             }
         };
+
+        (globalThis as any).performance = {
+            now: () => self.now
+        };
+    }
+
+    setViewport(width: number, height: number): void {
+        (globalThis as any).window.visualViewport = { width, height };
+    }
+
+    setSectionHeight(chapterIndex: number, height: number): void {
+        this.sectionHeights.set(chapterIndex, height);
+        for (const sec of this.sections) {
+            if (sec.getAttribute('data-chapter-index') === String(chapterIndex)) {
+                this.applySectionLayout(sec);
+            }
+        }
+    }
+
+    applySectionLayout(sec: MockElement): void {
+        const self = this;
+        const chapterIndex = Number(sec.getAttribute('data-chapter-index'));
+        const height = this.sectionHeights.get(chapterIndex) ?? sec.offsetHeight ?? 2400;
+        sec.offsetHeight = height;
+        const sectionTop = (): number => {
+            let top = 0;
+            for (const candidate of self.sections) {
+                if (candidate === sec) break;
+                top += candidate.offsetHeight || 0;
+            }
+            return top;
+        };
+        sec.getBoundingClientRect = () => {
+            const top = sectionTop();
+            return {
+                left: 0,
+                right: 400,
+                top: top - self.scrollY,
+                bottom: top + height - self.scrollY,
+                width: 400,
+                height
+            };
+        };
+        const blocks = sec.querySelectorAll('p');
+        blocks.forEach((block, index) => {
+            block.getBoundingClientRect = () => {
+                const top = sectionTop() + index * 80;
+                const left = index * 220;
+                return {
+                    left,
+                    right: left + 200,
+                    top: top - self.scrollY,
+                    bottom: top + 80 - self.scrollY,
+                    width: 200,
+                    height: 80
+                };
+            };
+        });
     }
 
     mountInitialSection(chapterIndex: number, options?: { slowImgSrc?: string; blocks?: number; scrollWidth?: number }): MockElement {
@@ -476,15 +569,28 @@ class TestStageHarness {
         }
     }
 
-    async flushNextRaf(): Promise<boolean> {
+    async flushNextRaf(timestamp: number = 16): Promise<boolean> {
         await this.flushMicrotasks();
         const first = this.rafQueue.entries().next();
         if (first.done) return false;
         const [id, cb] = first.value;
         this.rafQueue.delete(id);
-        cb(16);
+        this.now = timestamp;
+        cb(timestamp);
         await this.flushMicrotasks();
         return true;
+    }
+
+    async flushFrame(timestamp: number): Promise<number> {
+        await this.flushMicrotasks();
+        const entries = Array.from(this.rafQueue.entries());
+        this.rafQueue.clear();
+        this.now = timestamp;
+        for (const [, cb] of entries) {
+            cb(timestamp);
+        }
+        await this.flushMicrotasks();
+        return entries.length;
     }
 
     async flushAllRafs(maxSteps = 20): Promise<number> {
@@ -533,6 +639,7 @@ describe('StageManager Async Initialization, stageEpoch Guard & Seek Race Elimin
     let origElement: any;
     let origHtmlImg: any;
     let origSvgImg: any;
+    let origPerformance: any;
 
     beforeEach(() => {
         origWindow = (globalThis as any).window;
@@ -543,6 +650,7 @@ describe('StageManager Async Initialization, stageEpoch Guard & Seek Race Elimin
         origElement = (globalThis as any).Element;
         origHtmlImg = (globalThis as any).HTMLImageElement;
         origSvgImg = (globalThis as any).SVGImageElement;
+        origPerformance = (globalThis as any).performance;
 
         _resetInboundBridgeForTesting();
         harness = new TestStageHarness();
@@ -586,6 +694,7 @@ describe('StageManager Async Initialization, stageEpoch Guard & Seek Race Elimin
         (globalThis as any).Element = origElement;
         (globalThis as any).HTMLImageElement = origHtmlImg;
         (globalThis as any).SVGImageElement = origSvgImg;
+        (globalThis as any).performance = origPerformance;
     });
 
     it('should invalidate delayed navigate continuation when a newer navigate supersedes it', async () => {
@@ -1349,5 +1458,350 @@ describe('StageManager Async Initialization, stageEpoch Guard & Seek Race Elimin
         } finally {
             (globalThis as any).ResizeObserver = origRO;
         }
+    });
+
+    describe('Seamless scroll cross-chapter', () => {
+        const chapterIndices = () => harness.sections.map((sec) => sec.getAttribute('data-chapter-index'));
+
+        const setupChapters = (count: number, height = 2400) => {
+            for (let i = 0; i < count; i++) {
+                harness.setSectionHeight(i, height);
+                manager.cache.set(i, buildChapterBundle(i));
+            }
+        };
+
+        const navigateTo = async (chapterIndex: number, requestId = 1) => {
+            const nav = manager.navigate({ requestId, chapterIndex });
+            await harness.flushAllRafs();
+            await nav;
+        };
+
+        const scrollTo = async (offset: number) => {
+            harness.scrollY = offset;
+            harness.dispatchWindowEvent('scroll');
+            await harness.flushFrame(harness.now + 16);
+        };
+
+        const advanceAutoScroll = async (totalMs: number, stepMs = 100) => {
+            const samples: number[] = [];
+            let remaining = totalMs;
+            while (remaining > 0) {
+                const step = Math.min(stepMs, remaining);
+                const ran = await harness.flushFrame(harness.now + step);
+                if (ran === 0) break;
+                samples.push(harness.scrollY);
+                remaining -= step;
+            }
+            return samples;
+        };
+
+        beforeEach(() => {
+            readerStore.update('layout', {
+                mode: 'scroll',
+                animation: 'none',
+                scrollStepFraction: 0.9,
+                writingMode: 'horizontal-tb'
+            });
+            harness.setViewport(400, 800);
+        });
+
+        afterEach(() => {
+            setAutoScroll(false, 40);
+        });
+
+        it('appends the next chapter without replacing and activates it only after crossing the upper third', async () => {
+            setupChapters(5);
+            await navigateTo(0);
+            expect(harness.sections.length).toBe(1);
+            expect(manager.getCurrentChapterIndex()).toBe(0);
+
+            harness.outboundEvents.length = 0;
+            await scrollTo(800);
+            expect(chapterIndices()).toEqual(['0', '1']);
+            expect(manager.getCurrentChapterIndex()).toBe(0);
+            expect(harness.outboundEvents.some((e) => e.type === 'NEXT_CHAPTER')).toBe(false);
+
+            harness.outboundEvents.length = 0;
+            await scrollTo(2200);
+            expect(manager.getCurrentChapterIndex()).toBe(1);
+            expect(chapterIndices()).toEqual(['0', '1']);
+            expect(harness.outboundEvents).toContainEqual({
+                type: 'CHAPTER_ACTIVATED',
+                data: { chapterIndex: 1 }
+            });
+            const progress = harness.outboundEvents.filter((e) => e.type === 'PROGRESS_CHANGED').at(-1);
+            expect(progress?.data.chapterIndex).toBe(1);
+        });
+
+        it('appends the next chapter instead of asking the host when tapping next at the document end', async () => {
+            setupChapters(5);
+            await navigateTo(0);
+            harness.scrollY = 1600;
+            harness.outboundEvents.length = 0;
+
+            manager.turnNextPage();
+
+            expect(chapterIndices()).toEqual(['0', '1']);
+            expect(harness.outboundEvents.some((e) => e.type === 'NEXT_CHAPTER')).toBe(false);
+        });
+
+        it('preloads the next chapter when auto-scroll has about twenty seconds left beyond two screens', async () => {
+            setupChapters(5);
+            await navigateTo(0);
+            expect(harness.sections.length).toBe(1);
+
+            setAutoScroll(true, 300);
+            await harness.flushNextRaf(harness.now + 16);
+
+            expect(chapterIndices()).toEqual(['0', '1']);
+            expect(harness.outboundEvents.some((e) => e.type === 'NEXT_CHAPTER')).toBe(false);
+        });
+
+        it('keeps the auto-scroll timeline continuous across a chapter boundary', async () => {
+            setupChapters(5);
+            await navigateTo(0);
+            harness.outboundEvents.length = 0;
+
+            setAutoScroll(true, 300);
+            const samples = await advanceAutoScroll(16000, 100);
+
+            expect(manager.getCurrentChapterIndex()).toBe(1);
+            expect(chapterIndices()).toEqual(['0', '1', '2']);
+            expect(harness.outboundEvents.some((e) => e.type === 'NEXT_CHAPTER')).toBe(false);
+            expect(harness.outboundEvents).toContainEqual({
+                type: 'CHAPTER_ACTIVATED',
+                data: { chapterIndex: 1 }
+            });
+            expect(isAutoScrollEnabled()).toBe(true);
+            expect(isAutoScrollPaused()).toBe(false);
+            expect(samples.length).toBeGreaterThan(100);
+            for (let i = 1; i < samples.length; i++) {
+                expect(samples[i]).toBeGreaterThanOrEqual(samples[i - 1]);
+                expect(samples[i] - samples[i - 1]).toBeLessThan(20);
+            }
+        });
+
+        it('recycles offscreen chapters and compensates the scroll offset', async () => {
+            setupChapters(5);
+            await navigateTo(0);
+
+            await scrollTo(800);
+            expect(chapterIndices()).toEqual(['0', '1']);
+
+            await scrollTo(3200);
+            expect(chapterIndices()).toEqual(['0', '1', '2']);
+            expect(manager.getCurrentChapterIndex()).toBe(1);
+
+            await scrollTo(3200);
+            expect(chapterIndices()).toEqual(['1', '2']);
+            expect(harness.scrollY).toBe(800);
+            expect(manager.getCurrentChapterIndex()).toBe(1);
+            expect(harness.outboundEvents.some((e) => e.type === 'NEXT_CHAPTER')).toBe(false);
+        });
+
+        it('prepends the previous chapter when scrolling up near the top and compensates the offset', async () => {
+            setupChapters(5);
+            await navigateTo(1);
+            expect(chapterIndices()).toEqual(['1']);
+            expect(harness.scrollY).toBe(0);
+
+            await scrollTo(0);
+            expect(chapterIndices()).toEqual(['0', '1']);
+            expect(harness.scrollY).toBe(2400);
+            expect(manager.getCurrentChapterIndex()).toBe(1);
+            expect(harness.outboundEvents.some((e) => e.type === 'PREV_CHAPTER')).toBe(false);
+        });
+
+        it('pauses at the chapter end with a retry banner when the next chapter fails to load', async () => {
+            harness.setSectionHeight(0, 2400);
+            harness.setSectionHeight(1, 2400);
+            manager.cache.clear();
+            manager.cache.set(0, buildChapterBundle(0));
+            (globalThis as any).fetch = () => Promise.reject(new Error('offline'));
+
+            await navigateTo(0);
+            harness.outboundEvents.length = 0;
+            setAutoScroll(true, 300);
+            await advanceAutoScroll(12000, 100);
+
+            expect(isAutoScrollPaused()).toBe(true);
+            expect(harness.outboundEvents.some((e) => e.type === 'NEXT_CHAPTER')).toBe(false);
+            const banner = harness.bodyEl.children.find((el) => el.getAttribute('data-mr-retry-banner') === 'true');
+            expect(banner).toBeDefined();
+            expect(harness.scrollY).toBeCloseTo(1600, 0);
+
+            manager.cache.set(1, buildChapterBundle(1));
+            const button = banner!.children.find((el) => el.tagName === 'BUTTON');
+            expect(button).toBeDefined();
+            const clickListeners = Array.from((button as any).__getListeners('click')) as Array<(event: any) => void>;
+            clickListeners.forEach((cb) => cb({ preventDefault: () => {}, stopPropagation: () => {} }));
+            await harness.flushMicrotasks();
+
+            expect(chapterIndices()).toEqual(['0', '1']);
+            expect(isAutoScrollPaused()).toBe(false);
+            expect(isAutoScrollEnabled()).toBe(true);
+            expect(harness.bodyEl.children.some((el) => el.getAttribute('data-mr-retry-banner') === 'true')).toBe(false);
+
+            await advanceAutoScroll(1000, 100);
+            expect(harness.scrollY).toBeGreaterThan(1600);
+        });
+
+        it('finishes auto-scroll normally at the end of the last chapter', async () => {
+            setMetadata({
+                bookUuid: 'book-test',
+                totalChapters: 1,
+                minChapterIndex: 0,
+                chapterUrls: ['https://reader.aperire.local/books/book-test/ch0.xhtml?__chapter=0']
+            });
+            harness.setSectionHeight(0, 2400);
+            manager.cache.set(0, buildChapterBundle(0));
+
+            await navigateTo(0);
+            harness.outboundEvents.length = 0;
+            setAutoScroll(true, 300);
+            await advanceAutoScroll(12000, 100);
+
+            expect(harness.outboundEvents).toContainEqual({ type: 'AUTO_SCROLL_FINISHED', data: {} });
+            expect(harness.outboundEvents.some((e) => e.type === 'NEXT_CHAPTER')).toBe(false);
+            expect(isAutoScrollPaused()).toBe(true);
+            const hint = harness.bodyEl.children.find((el) => el.textContent === '已到全书末尾');
+            expect(hint).toBeDefined();
+        });
+
+        it('keeps steady auto-scroll free of per-frame layout reads', async () => {
+            setupChapters(5);
+            await navigateTo(0);
+
+            let rectReads = 0;
+            const section = harness.sections[0];
+            const originalSectionRect = section.getBoundingClientRect;
+            section.getBoundingClientRect = () => {
+                rectReads += 1;
+                return originalSectionRect();
+            };
+            for (const block of section.querySelectorAll('p')) {
+                const originalBlockRect = block.getBoundingClientRect;
+                block.getBoundingClientRect = () => {
+                    rectReads += 1;
+                    return originalBlockRect();
+                };
+            }
+
+            setAutoScroll(true, 40);
+            const readsAfterStart = harness.scrollHeightReads;
+            await advanceAutoScroll(160, 16);
+
+            expect(rectReads).toBe(0);
+            expect(harness.scrollHeightReads).toBe(readsAfterStart);
+        });
+
+        it('compensates scroll when an image above the reading position loads with a new height', async () => {
+            setMetadata({
+                bookUuid: 'book-test',
+                totalChapters: 1,
+                minChapterIndex: 0,
+                chapterUrls: ['https://reader.aperire.local/books/book-test/ch0.xhtml?__chapter=0']
+            });
+            const slowImgSrc = 'https://reader.aperire.local/books/book-test/slow.jpg';
+            harness.setSectionHeight(0, 2400);
+            manager.cache.set(0, buildChapterBundle(0, { slowImgSrc, sizedImg: true }));
+
+            await navigateTo(0);
+            await scrollTo(800);
+
+            const img = harness.sections[0].querySelector('img');
+            expect(img).toBeDefined();
+            img!.getBoundingClientRect = () => ({
+                left: 0,
+                right: 400,
+                top: 0,
+                bottom: 300,
+                width: 400,
+                height: 300
+            });
+            harness.pendingImages.get(slowImgSrc)!.resolveLoad();
+            await harness.flushMicrotasks();
+
+            expect(harness.scrollY).toBe(1000);
+            expect(manager.getCurrentChapterIndex()).toBe(0);
+        });
+
+        it('compensates scroll when a previous chapter resizes above the active chapter', async () => {
+            const origRO = (globalThis as any).ResizeObserver;
+            let roCallback: ((entries: Array<{ target?: any; contentRect: { width: number; height: number } }>) => void) | null = null;
+            (globalThis as any).ResizeObserver = class MockResizeObserver {
+                constructor(cb: any) {
+                    roCallback = cb;
+                }
+                observe() {}
+                unobserve() {}
+                disconnect() {}
+            };
+
+            try {
+                setupChapters(5);
+                await navigateTo(0);
+                await scrollTo(800);
+                await scrollTo(2200);
+                expect(manager.getCurrentChapterIndex()).toBe(1);
+                expect(harness.scrollY).toBe(2200);
+
+                const previousSection = harness.sections[0];
+                harness.setSectionHeight(0, 2800);
+                roCallback?.([{ target: previousSection, contentRect: { width: 400, height: 2800 } }]);
+                await harness.flushMicrotasks();
+
+                expect(harness.scrollY).toBe(2600);
+                expect(manager.getCurrentChapterIndex()).toBe(1);
+            } finally {
+                (globalThis as any).ResizeObserver = origRO;
+            }
+        });
+
+        it('keeps only the active chapter when switching between scroll and paged modes', async () => {
+            setupChapters(5);
+            await navigateTo(0);
+            await scrollTo(800);
+            await scrollTo(2200);
+            expect(manager.getCurrentChapterIndex()).toBe(1);
+            expect(chapterIndices()).toEqual(['0', '1']);
+
+            readerStore.update('layout', { mode: 'paged', animation: 'none', scrollStepFraction: 0.9 });
+            manager.onPageModeChanged(false);
+            await harness.flushAllRafs();
+            expect(chapterIndices()).toEqual(['1']);
+            expect(manager.getCurrentChapterIndex()).toBe(1);
+            expect(manager.scrollLayout.getChapterBoundaries().length).toBe(0);
+
+            readerStore.update('layout', { mode: 'scroll', animation: 'none', scrollStepFraction: 0.9 });
+            manager.onPageModeChanged(true);
+            await harness.flushAllRafs();
+            expect(chapterIndices()).toEqual(['1']);
+            expect(manager.getCurrentChapterIndex()).toBe(1);
+            expect(manager.scrollLayout.getChapterBoundaries().length).toBe(1);
+        });
+
+        it('reanchors typography changes inside the active appended chapter and annotates all mounted sections', async () => {
+            setupChapters(5);
+            const chapter1Bundle = buildChapterBundle(1);
+            chapter1Bundle.sectionHtml = '<section id="chapter-1" class="mr-chapter" data-chapter-index="1"><p>Chapter 1 block 0</p><p> </p><p>Chapter 1 block 2</p></section>';
+            manager.cache.set(1, chapter1Bundle);
+
+            await navigateTo(0);
+            await scrollTo(800);
+            await scrollTo(2200);
+            expect(manager.getCurrentChapterIndex()).toBe(1);
+            expect(chapterIndices()).toEqual(['0', '1']);
+
+            manager.onTypographyChanged(['collapse-blank-lines']);
+            await harness.flushAllRafs();
+            const blankParagraph = harness.sections[1].querySelectorAll('p')[1];
+            expect(blankParagraph.classList.contains('mr-blank-line')).toBe(true);
+
+            manager.scheduleReanchor(2, false);
+            await harness.flushAllRafs();
+            expect(harness.scrollY).toBe(2560);
+            expect(manager.getCurrentChapterIndex()).toBe(1);
+        });
     });
 });

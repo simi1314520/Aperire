@@ -677,9 +677,17 @@ class WebEngineController : ReaderEngineHandle {
             is ReaderOutboundEvent.ImageLongPress -> bridge?.state?.onImageLongPress?.invoke(event)
             is ReaderOutboundEvent.PrevChapter -> bridge?.state?.onPrevChapter?.invoke()
             is ReaderOutboundEvent.NextChapter -> bridge?.state?.onNextChapter?.invoke()
+            is ReaderOutboundEvent.ChapterActivated -> {
+                val ready = _phase.value as? WebEnginePhase.Ready
+                if (ready != null && ready.activeChapterIndex != event.chapterIndex) {
+                    _phase.value = ready.copy(activeChapterIndex = event.chapterIndex)
+                }
+                bridge?.state?.onChapterActivated?.invoke(event.chapterIndex)
+            }
             is ReaderOutboundEvent.AutoScrollPaused -> bridge?.state?.onAutoScrollPaused?.invoke()
             is ReaderOutboundEvent.AutoScrollPauseState ->
                 bridge?.state?.onAutoScrollPauseState?.invoke(event.paused)
+            is ReaderOutboundEvent.AutoScrollFinished -> bridge?.state?.onAutoScrollFinished?.invoke()
             is ReaderOutboundEvent.Haptic -> bridge?.onHaptic(
                 if (event.type == HapticFeedbackType.TURN) "turn" else "boundary"
             )

@@ -38,6 +38,13 @@ import {
 
 export { mergeLineIntervals, type LineInterval } from './read-zone-dimmer';
 
+export interface ScrollChapterBoundary {
+    chapterIndex: number;
+    section: HTMLElement;
+    top: number;
+    height: number;
+}
+
 const SCROLL_GUIDE_MANUAL_DRIFT_PX = 2;
 const LINE_BLOCK_SCAN_PADDING_PX = 36;
 const MAX_LINE_SNAP_PX = 120;
@@ -250,21 +257,95 @@ export class ScrollLayout extends BaseLayoutEngine {
     private scrollRafId = 0;
     private blocksSection: HTMLElement | null = null;
     private readonly readZoneDimmer = new ReadZoneDimmer();
+    private chapterBoundaries: ScrollChapterBoundary[] = [];
+    private activeChapterIndex = -1;
 
     private readLogicalOffset(): number {
         if (isVerticalWriting()) return getRtlScrollOffset();
         return getScrollY();
     }
 
-    private scrollToLogicalOffsetInstant(offset: number): void {
+    /** 读取真实文档滚动偏移（不依赖自动滚动时间线），供重排测量使用。 */
+    readDocumentLogicalOffset(): number {
+        return this.readLogicalOffset();
+    }
+
+    /** 当前逻辑偏移：自动滚动驱动时使用时间线偏移，避免读 scrollY。 */
+    getCurrentLogicalOffset(): number {
+        return isAutoScrollDriving() ? getAutoScrollOffset() : this.readLogicalOffset();
+    }
+
+    /** 缓存视口主轴尺寸，供逐帧跨章判定使用，不触发布局读取。 */
+    getCachedViewportExtent(): number {
+        const vertical = isVerticalWriting();
+        const extent = vertical ? this.metrics.viewportWidth : this.metrics.viewportHeight;
+        if (extent > 1) return extent;
+        return vertical ? getViewportWidth() : getViewportHeight();
+    }
+
+    getCachedStep(): number {
+        return this.metrics.step > 1 ? this.metrics.step : this.getCachedViewportExtent();
+    }
+
+    setChapterBoundaries(boundaries: readonly ScrollChapterBoundary[]): void {
+        this.chapterBoundaries = boundaries.map((item) => ({ ...item }));
+        this.markDirty();
+    }
+
+    clearChapterBoundaries(): void {
+        this.chapterBoundaries = [];
+        this.activeChapterIndex = -1;
+        this.markDirty();
+    }
+
+    getChapterBoundaries(): readonly ScrollChapterBoundary[] {
+        return this.chapterBoundaries;
+    }
+
+    getChapterBoundary(chapterIndex: number): ScrollChapterBoundary | null {
+        if (this.chapterBoundaries.length === 0) return null;
+        return this.chapterBoundaries.find((item) => item.chapterIndex === chapterIndex)
+            ?? this.chapterBoundaries.find((item) => item.section === this.currentSection)
+            ?? null;
+    }
+
+    getActiveChapterBoundary(): ScrollChapterBoundary | null {
+        if (this.chapterBoundaries.length === 0) return null;
+        return this.chapterBoundaries.find((item) => item.chapterIndex === this.activeChapterIndex)
+            ?? this.chapterBoundaries.find((item) => item.section === this.currentSection)
+            ?? null;
+    }
+
+    setActiveChapter(chapterIndex: number, section: HTMLElement, computeVisibleBlock: boolean = true): void {
+        this.activeChapterIndex = chapterIndex;
+        this.currentSection = section;
+        if (this.blocksSection !== section) {
+            this.cachedBlocks = Array.from(section.querySelectorAll<HTMLElement>(BLOCK_SELECTOR));
+            this.blocksSection = section;
+        }
+        this.resetSnippetCache();
+        this.lastVisibleBlockIndex = computeVisibleBlock ? this.getVisibleBlockIndex(section) : 0;
+    }
+
+    private applyLogicalOffsetInstant(offset: number): void {
         if (isVerticalWriting()) {
             window.scrollTo({ left: offset === 0 ? 0 : -offset, top: 0, behavior: 'instant' });
         } else {
             window.scrollTo({ top: offset, behavior: 'instant' });
         }
+    }
+
+    private scrollToLogicalOffsetInstant(offset: number): void {
+        this.applyLogicalOffsetInstant(offset);
         // 目录/进度条/边缘窥视/字体重锚定等外部跳转：显式同步自动滚动锚点，
         // 替代滚动期间定时轮询 window.scrollY（会强制样式/布局更新）。
         notifyAutoScrollExternalScroll();
+    }
+
+    /** 回收/前插补偿：直接落位且不把自动滚动锚点重置到 scrollY，由调用方显式平移时间线。 */
+    setLogicalOffsetInstant(offset: number, syncAutoScroll: boolean = true): void {
+        this.applyLogicalOffsetInstant(offset);
+        if (syncAutoScroll) notifyAutoScrollExternalScroll();
     }
 
     private scrollToLogicalOffsetFrame(offset: number): void {
@@ -297,6 +378,8 @@ export class ScrollLayout extends BaseLayoutEngine {
         this.cachedBlocks = [];
         this.currentSection = null;
         this.blocksSection = null;
+        this.chapterBoundaries = [];
+        this.activeChapterIndex = -1;
         this.resetSnippetCache();
     }
 
@@ -471,6 +554,8 @@ export class ScrollLayout extends BaseLayoutEngine {
         this.stopSmoothScroll();
         this.clearScrollGuide();
         this.currentSection = entry.section;
+        this.activeChapterIndex = entry.chapterIndex;
+        this.chapterBoundaries = [];
         unwrapMultiImagePages(entry.section);
         entry.section.style.transform = '';
         entry.section.style.opacity = '1';
@@ -493,6 +578,10 @@ export class ScrollLayout extends BaseLayoutEngine {
         return idx;
     }
 
+    getLastVisibleBlockIndex(): number {
+        return this.lastVisibleBlockIndex;
+    }
+
     scrollToBlock(blockIndex: number): void {
         this.stopSmoothScroll();
         this.clearScrollGuide();
@@ -500,8 +589,10 @@ export class ScrollLayout extends BaseLayoutEngine {
         if (blockIndex < 0 || (this.cachedBlocks.length > 0 && blockIndex >= this.cachedBlocks.length)) {
             return;
         }
+        const boundary = this.getActiveChapterBoundary();
+        const chapterStart = boundary ? boundary.top : 0;
         const clamped = (blockIndex === 0 || this.cachedBlocks.length === 0)
-            ? 0
+            ? chapterStart
             : Math.min(
                 maxScroll,
                 Math.max(0, this.resolveRectLogicalOffset(this.cachedBlocks[blockIndex].getBoundingClientRect(), this.readLogicalOffset(), viewportWidth))
@@ -523,9 +614,12 @@ export class ScrollLayout extends BaseLayoutEngine {
             : (rect.top >= extent * 0.12 && rect.bottom <= extent * 0.85);
         if (inSafeZone) return;
 
+        const boundary = this.getChapterBoundary(chapterIndex);
+        const minOffset = boundary ? boundary.top : 0;
+        const maxOffset = boundary ? boundary.top + Math.max(0, boundary.height - extent) : maxScroll;
         const targetOffset = Math.min(
-            maxScroll,
-            Math.max(0, this.resolveRectLogicalOffset(rect, currentOffset, viewportWidth) - extent * 0.3)
+            maxOffset,
+            Math.max(minOffset, this.resolveRectLogicalOffset(rect, currentOffset, viewportWidth) - extent * 0.3)
         );
         this.lastVisibleBlockIndex = blockIndex;
         this.triggerSmoothScroll(targetOffset);
@@ -543,9 +637,18 @@ export class ScrollLayout extends BaseLayoutEngine {
     ): void {
         this.stopSmoothScroll();
         this.clearScrollGuide();
-        const { maxScroll } = this.measureMetrics(section);
+        const { maxScroll, step } = this.measureMetrics(section);
+        const boundary = this.getActiveChapterBoundary();
+        const chapterTop = boundary ? boundary.top : 0;
+        const chapterMaxScroll = boundary ? Math.max(0, boundary.height - step) : maxScroll;
         if (toEnd) {
-            this.scrollToEnd();
+            if (boundary) {
+                const target = chapterTop + chapterMaxScroll;
+                this.scrollToLogicalOffsetInstant(target);
+                this.reportProgress(target, maxScroll, 0, section);
+            } else {
+                this.scrollToEnd();
+            }
         } else if (
             searchAnchor != null ||
             (typeof targetImagePath === 'string' && targetImagePath.length > 0) ||
@@ -555,12 +658,12 @@ export class ScrollLayout extends BaseLayoutEngine {
             const chIdx = resolveChapterIndexFromSection(section) ?? -1;
             this.restoreProgress(initialProgress, initialBlockIndex, chIdx, targetImagePath, searchAnchor, targetAnchor);
         } else if (initialProgress > 0) {
-            const clamped = Math.min(maxScroll, Math.max(0, Math.floor(maxScroll * initialProgress)));
+            const clamped = chapterTop + Math.min(chapterMaxScroll, Math.max(0, Math.floor(chapterMaxScroll * initialProgress)));
             this.scrollToLogicalOffsetInstant(clamped);
             this.reportProgress(clamped, maxScroll, 0, section);
         } else {
-            this.scrollToLogicalOffsetInstant(0);
-            this.reportProgress(0, maxScroll, 0, section);
+            this.scrollToLogicalOffsetInstant(chapterTop);
+            this.reportProgress(chapterTop, maxScroll, 0, section);
         }
     }
 
@@ -580,9 +683,14 @@ export class ScrollLayout extends BaseLayoutEngine {
             : undefined;
         const currentSection = this.currentSection;
         const currentOffset = this.readLogicalOffset();
+        const boundary = validChapterIndex !== undefined
+            ? this.getChapterBoundary(validChapterIndex)
+            : this.getActiveChapterBoundary();
+        const chapterTop = boundary ? boundary.top : 0;
+        const chapterMaxScroll = boundary ? Math.max(0, boundary.height - step) : maxScroll;
 
         const commitOffset = (offset: number, resolvedBlock?: number) => {
-            const clamped = Math.min(maxScroll, Math.max(0, offset));
+            const clamped = Math.min(chapterTop + chapterMaxScroll, Math.max(chapterTop, offset));
             this.scrollToLogicalOffsetInstant(clamped);
             if (resolvedBlock !== undefined) {
                 this.lastVisibleBlockIndex = resolvedBlock;
@@ -591,7 +699,7 @@ export class ScrollLayout extends BaseLayoutEngine {
         };
 
         if (blockIndex === JUMP_TO_END_SENTINEL) {
-            commitOffset(maxScroll, 0);
+            commitOffset(chapterTop + chapterMaxScroll, 0);
             return;
         }
         if (searchAnchor) {
@@ -623,23 +731,30 @@ export class ScrollLayout extends BaseLayoutEngine {
 
         const clampedProgress = Math.min(1.0, Math.max(0.0, Number.isFinite(progress) ? progress : 0.0));
         const resolvedBlock = clampedProgress > 0 && (!blockIndex || blockIndex <= 0) ? undefined : blockIndex;
-        commitOffset(Math.floor(maxScroll * clampedProgress), resolvedBlock);
+        commitOffset(chapterTop + Math.floor(chapterMaxScroll * clampedProgress), resolvedBlock);
     }
 
     checkScrollState(currentChapterIndex: number, immediate?: boolean): void {
+        const boundary = this.getChapterBoundary(currentChapterIndex) ?? this.getActiveChapterBoundary();
         if (isAutoScrollDriving()) {
             // 自动滚动中由 auto-scroll 按 1Hz 驱动本函数：直接使用时间线偏移与缓存 metrics，
             // 不读 scrollY / offsetHeight / scrollHeight，避免任何布局读写打断滚动。
             const currentOffset = getAutoScrollOffset();
             const { step, totalExtent } = !this.isDirty ? this.metrics : this.getMetrics();
-            const { percent, currentPage, totalPages } = computeScrollPagination(currentOffset, totalExtent, step);
+            const pagination = boundary
+                ? computeScrollPagination(
+                    Math.max(0, Math.min(Math.max(0, boundary.height - step), currentOffset - boundary.top)),
+                    boundary.height,
+                    step
+                )
+                : computeScrollPagination(currentOffset, totalExtent, step);
             const snippet = this.resolveSnippet(this.currentSection, this.lastVisibleBlockIndex);
             this.callbacks?.onProgress({
-                percent,
+                percent: pagination.percent,
                 blockIndex: this.lastVisibleBlockIndex,
                 chapterIndex: currentChapterIndex,
-                currentPage,
-                totalPages,
+                currentPage: pagination.currentPage,
+                totalPages: pagination.totalPages,
                 ...(snippet ? { snippet } : {})
             }, immediate);
             return;
@@ -653,15 +768,21 @@ export class ScrollLayout extends BaseLayoutEngine {
             this.clearScrollGuide();
         }
         const { step, totalExtent } = this.getMetrics();
-        const { percent, currentPage, totalPages } = computeScrollPagination(currentOffset, totalExtent, step);
+        const pagination = boundary
+            ? computeScrollPagination(
+                Math.max(0, Math.min(Math.max(0, boundary.height - step), currentOffset - boundary.top)),
+                boundary.height,
+                step
+            )
+            : computeScrollPagination(currentOffset, totalExtent, step);
         const snippet = this.resolveSnippet(this.currentSection, this.lastVisibleBlockIndex);
 
         this.callbacks?.onProgress({
-            percent,
+            percent: pagination.percent,
             blockIndex: this.lastVisibleBlockIndex,
             chapterIndex: currentChapterIndex,
-            currentPage,
-            totalPages,
+            currentPage: pagination.currentPage,
+            totalPages: pagination.totalPages,
             ...(snippet ? { snippet } : {})
         }, immediate);
     }
@@ -673,6 +794,25 @@ export class ScrollLayout extends BaseLayoutEngine {
         section?: HTMLElement | null,
         chapterIndex?: number
     ): void {
+        const boundary = chapterIndex !== undefined
+            ? this.getChapterBoundary(chapterIndex)
+            : this.getActiveChapterBoundary();
+        if (boundary) {
+            const step = this.getCachedStep();
+            const chapterMax = Math.max(0, boundary.height - step);
+            const chapterCurrent = Math.max(0, Math.min(chapterMax, current - boundary.top));
+            this.emitProgress(
+                'ScrollLayout',
+                chapterCurrent,
+                chapterMax,
+                blockIndex,
+                section,
+                chapterIndex,
+                true,
+                (offset) => computeScrollPagination(offset, boundary.height, step)
+            );
+            return;
+        }
         this.emitProgress(
             'ScrollLayout',
             current,
@@ -729,7 +869,10 @@ export class ScrollLayout extends BaseLayoutEngine {
             );
         }
 
-        if (context.scrollGuideLine) {
+        const boundary = this.getActiveChapterBoundary();
+        const targetWithinActiveChapter = !boundary ||
+            (nextTarget >= boundary.top && nextTarget <= boundary.top + boundary.height);
+        if (context.scrollGuideLine && targetWithinActiveChapter) {
             this.readZoneDimmer.apply({
                 section: this.currentSection,
                 direction,
@@ -774,8 +917,12 @@ export class ScrollLayout extends BaseLayoutEngine {
         this.stopSmoothScroll();
         this.clearScrollGuide();
         const { maxScroll } = this.getMetrics();
+        const boundary = this.getActiveChapterBoundary();
+        const step = this.getCachedStep();
+        const chapterTop = boundary ? boundary.top : 0;
+        const chapterMax = boundary ? Math.max(0, boundary.height - step) : maxScroll;
         const clampedProgress = Math.min(1, Math.max(0, Number.isFinite(progress) ? progress : 0));
-        const targetOffset = Math.min(maxScroll, Math.max(0, Math.round(clampedProgress * maxScroll)));
+        const targetOffset = chapterTop + Math.min(chapterMax, Math.max(0, Math.round(clampedProgress * chapterMax)));
         this.scrollToLogicalOffsetInstant(targetOffset);
         if (report) {
             const blockIdx = this.getVisibleBlockIndex();

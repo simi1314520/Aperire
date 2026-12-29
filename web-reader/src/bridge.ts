@@ -49,8 +49,10 @@ export interface ReaderOutboundEventMap {
     };
     PREV_CHAPTER: Record<string, never>;
     NEXT_CHAPTER: Record<string, never>;
+    CHAPTER_ACTIVATED: { chapterIndex: number };
     AUTO_SCROLL_PAUSED: Record<string, never>;
     AUTO_SCROLL_PAUSE_STATE: { paused: boolean };
+    AUTO_SCROLL_FINISHED: Record<string, never>;
     HAPTIC: { type: 'boundary' | 'turn' };
     TEXT_SELECTION_CHANGED: {
         active: boolean;
@@ -369,6 +371,12 @@ export const Bridge = {
         this.sendEvent('NEXT_CHAPTER');
     },
 
+    /** 无缝滚动跨过章节分界线后通知宿主更新当前章节状态（只更新状态，不触发重新加载）。 */
+    notifyChapterActivated(chapterIndex: number): void {
+        if (!Number.isInteger(chapterIndex) || chapterIndex < 0) return;
+        this.sendEvent('CHAPTER_ACTIVATED', { chapterIndex });
+    },
+
     onAutoScrollPaused(): void {
         this.sendEvent('AUTO_SCROLL_PAUSED');
     },
@@ -376,6 +384,11 @@ export const Bridge = {
     /** 自动阅读暂停/恢复状态变化：宿主据此显示/隐藏顶栏底栏菜单。 */
     onAutoScrollPauseState(paused: boolean): void {
         this.sendEvent('AUTO_SCROLL_PAUSE_STATE', { paused });
+    },
+
+    /** 最后一章滚完：宿主关闭自动滚动开关，避免停在末尾反复重启。 */
+    onAutoScrollFinished(): void {
+        this.sendEvent('AUTO_SCROLL_FINISHED');
     },
 
     /** 自动滚动开关变化时调用：开启期间进度回传节流到约 1s 一次，关闭时立即补发最新进度。 */

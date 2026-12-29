@@ -228,6 +228,35 @@ class ReaderViewModelTest {
     }
 
     @Test
+    fun testOnChapterActivatedFromWebUpdatesStateWithoutReloadAndAcceptsProgress() {
+        val bookId = seedBookWithChapters()
+        val (vm, _, _) = createViewModel(bookId = bookId, initialChapterIndex = 1)
+
+        vm.onChapterActivatedFromWeb(2)
+
+        assertEquals(2, vm.uiState.value.currentChapterIndex)
+        assertEquals(ReaderNavigationPhase.Idle(2), vm.uiState.value.navigationPhase)
+        assertEquals(ReaderChapterLoadStatus.Idle, vm.uiState.value.chapterLoadStatus)
+
+        vm.updateProgress(
+            chapterIndex = 2,
+            charOffset = 100,
+            chapterProgress = 0.5f,
+            currentPage = 1,
+            totalPages = 10,
+            immediate = true
+        )
+        assertEquals(2, vm.uiState.value.currentChapterIndex)
+        assertEquals(0.5f, vm.uiState.value.currentChapterProgress, 0.0001f)
+
+        vm.switchChapter(chapterIndex = 3)
+        assertTrue(vm.uiState.value.navigationPhase is ReaderNavigationPhase.Seeking)
+        vm.onChapterActivatedFromWeb(2)
+        assertEquals(2, vm.uiState.value.currentChapterIndex)
+        assertTrue(vm.uiState.value.navigationPhase is ReaderNavigationPhase.Seeking)
+    }
+
+    @Test
     fun testSwitchChapterAndNavigationAckTransitionsPhaseAndConfirmedChapter() {
         val bookId = seedBookWithChapters()
         val (vm, _, _) = createViewModel(bookId = bookId, initialChapterIndex = 1)

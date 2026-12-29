@@ -431,9 +431,12 @@ fun ReaderWebCanvas(
         enginePhase is WebEnginePhase.Ready && !isSelectionActive
     val latestAutoScrollActiveRef = rememberUpdatedState(autoScrollActive)
 
-    // 自动滚动期间取消宿主侧邻章预取，恢复/暂停后再继续预取（LaunchedEffect 取消会终止 IO 协程）。
+    // 自动滚动期间只预取下一章，避免邻章窗口与逐帧渲染抢资源；暂停/关闭后恢复完整窗口预取。
     LaunchedEffect(assetProvider, warmupChapter.index, isBookPainted, autoScrollActive) {
-        if (isBookPainted && !autoScrollActive) {
+        if (!isBookPainted) return@LaunchedEffect
+        if (autoScrollActive) {
+            assetProvider.preloadNextChapterAsync(scope = this, centerChapterIndex = warmupChapter.index)
+        } else {
             assetProvider.preloadWindowAsync(scope = this, centerChapterIndex = warmupChapter.index)
         }
     }

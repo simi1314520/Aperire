@@ -5,13 +5,25 @@ import { PagedLayout } from './paged-layout';
 import { ScrollLayout } from './scroll-layout';
 import { ChapterCache, parseChapterSection } from './cache';
 import { annotateSectionIfEnabled } from './blank-lines';
+import { unwrapMultiImagePages } from './multi-image';
 import { Bridge } from '../bridge';
 import {
+    finishAutoScrollAtEnd,
+    getAutoScrollOffset,
+    getAutoScrollSpeedPxPerSecond,
     invalidateAutoScrollMetrics,
     isAutoScrollArmed,
     isAutoScrollDriving,
+    isAutoScrollEnabled,
+    isAutoScrollPaused,
     notifyAutoScrollChapterReady,
+    notifyAutoScrollContentExtended,
+    pauseAutoScrollForChapterError,
+    resumeAutoScrollAfterError,
+    setAutoScrollEndCallback,
     setAutoScrollProgressCallback,
+    setAutoScrollTickCallback,
+    shiftAutoScrollOffset,
     subscribeAutoScrollActivity
 } from '../auto-scroll';
 import { readerStore, getMetadata, isPaged, isVerticalWriting, isRtlProgression, getScrollStepFraction, isScrollGuideLineEnabled, usesNativePageTurnAnimation } from '../store';
@@ -23,13 +35,15 @@ import {
     getViewportWidth,
     scheduleFrame,
     cancelFrame,
+    syncBodyClasses,
     type FrameHandle
 } from '../utils';
 import { animateChapterTransition } from '../motion';
 import { clearSelection } from '../selection';
 import {
-    applySearchHighlightsToSection,
+    applySearchHighlightsToSections,
     clearSearchHighlights,
+    type SearchHighlightSection,
     type SearchHighlightTarget,
     type SearchMatchAnchor
 } from '../search-highlight';
@@ -80,6 +94,33 @@ function warmSizedImagesAsync(section: HTMLElement): void {
     }
 }
 
+interface ScrollChapterEntry {
+    chapterIndex: number;
+    section: HTMLElement;
+    bundle: ChapterBundlePayload;
+    top: number;
+    height: number;
+}
+
+interface ReadingAnchor {
+    chapterIndex: number;
+    blockIndex: number;
+    viewportOffset: number;
+}
+
+interface ObservedImage {
+    img: HTMLImageElement;
+    lastTop: number;
+    lastHeight: number;
+    cleanup: () => void;
+}
+
+const MAX_MOUNTED_SCROLL_CHAPTERS = 3;
+const SCROLL_PRELOAD_SCREENS = 2;
+const SCROLL_PRELOAD_SECONDS = 20;
+const SCROLL_ANCHOR_CAPTURE_DELAY_MS = 150;
+const SCROLL_CHAPTER_GAP_TOLERANCE_PX = 0.5;
+
 /**
  * 统一舞台控制器与策略路由器。
  *
@@ -112,7 +153,27 @@ export class StageManager {
     private unsubscribeViewportResize: (() => void) | null = null;
     private sectionResizeObserver: ResizeObserver | null = null;
     private observedSection: HTMLElement | null = null;
-    private observedSectionExtent = 0;
+    private observedSectionExtents = new Map<HTMLElement, number>();
+
+    private scrollChapters: ScrollChapterEntry[] = [];
+    private seamlessGeneration = 0;
+    private seamlessNextLoadPromise: Promise<void> | null = null;
+    private seamlessNextLoadIndex = -1;
+    private seamlessPrevLoadPromise: Promise<void> | null = null;
+    private seamlessPrevLoadIndex = -1;
+    private seamlessFailedChapterIndex = -1;
+    private seamlessFailedDirection: 'next' | 'prev' = 'next';
+    private seamlessRetryBanner: HTMLElement | null = null;
+    private seamlessRetryTextEl: HTMLElement | null = null;
+    private seamlessRetryInFlight = false;
+    private seamlessPausedForError = false;
+    private lastRecycledLeadingChapterIndex = -1;
+    private lastSeamlessOffset = 0;
+    private seamlessAnchorCaptureTimer: ReturnType<typeof setTimeout> | null = null;
+    private readingAnchor: ReadingAnchor | null = null;
+    private observedImages = new Map<HTMLElement, ObservedImage[]>();
+    private scrollExternalCssRefs = new Map<string, { link: HTMLLinkElement; chapters: Set<number> }>();
+    private scrollInlineStyles = new Map<number, HTMLStyleElement>();
 
     private lastExternalCssKey = '';
     private lastInlineCss = '';
@@ -143,8 +204,7 @@ export class StageManager {
                 const nearEnd = info.percent >= 0.72 ||
                     (typeof info.totalPages === 'number' && info.totalPages > 0 &&
                         typeof info.currentPage === 'number' && info.currentPage >= info.totalPages - 1);
-                // 自动滚动中不触发下一章加载/预解析，暂停或关闭后再补上。
-                if (nearEnd && info.chapterIndex >= 0 && !isAutoScrollArmed()) {
+                if (nearEnd && info.chapterIndex >= 0) {
                     this.cache.schedulePrepareNextChapter(info.chapterIndex + 1);
                 }
                 Bridge.onProgressUpdate(
@@ -159,6 +219,30 @@ export class StageManager {
                 );
             },
             onBoundary: (direction: 'next' | 'prev') => {
+                if (!isPaged() && this.scrollChapters.length > 0) {
+                    const meta = getMetadata();
+                    if (direction === 'next') {
+                        const lastEntry = this.scrollChapters[this.scrollChapters.length - 1];
+                        const nextIndex = lastEntry.chapterIndex + 1;
+                        if (nextIndex < meta.totalChapters) {
+                            const cached = this.cache.get(nextIndex);
+                            if (cached) this.tryAppendScrollChapter(nextIndex, cached);
+                            else void this.ensureNextScrollChapterLoaded(nextIndex);
+                            return;
+                        }
+                        if (this.currentChapterIndex < meta.totalChapters - 1) return;
+                    } else {
+                        const firstEntry = this.scrollChapters[0];
+                        const prevIndex = firstEntry.chapterIndex - 1;
+                        if (prevIndex >= meta.minChapterIndex) {
+                            const cached = this.cache.get(prevIndex);
+                            if (cached) this.tryPrependScrollChapter(prevIndex, cached);
+                            else void this.ensurePreviousScrollChapterLoaded(prevIndex);
+                            return;
+                        }
+                        if (this.currentChapterIndex > meta.minChapterIndex) return;
+                    }
+                }
                 if (direction === 'next') Bridge.onNextChapter();
                 else Bridge.onPrevChapter();
             },
@@ -176,13 +260,21 @@ export class StageManager {
             }
         });
 
-        // 自动滚动期间取消邻章预取/预解析；暂停或关闭后恢复当前章的邻章预取。
-        subscribeAutoScrollActivity((armed) => {
-            if (armed) {
-                this.cache.cancelPendingWork();
-                return;
+        // 自动滚动每帧推进后做跨章激活/预加载判定：只读缓存边界，不读布局。
+        setAutoScrollTickCallback((offset) => {
+            if (this.isStageSettled() && !isPaged()) {
+                this.handleSeamlessScrollTick(offset);
             }
-            if (!this.hasMountedStage()) return;
+        });
+
+        // 自动滚动到达文档末尾：由 Stage 决定续章、暂停重试或全书结束。
+        setAutoScrollEndCallback(() => {
+            this.handleAutoScrollDocumentEnd();
+        });
+
+        // 自动滚动期间不再取消预加载；暂停或关闭后恢复当前章的邻章预取。
+        subscribeAutoScrollActivity((armed) => {
+            if (armed || !this.hasMountedStage()) return;
             const idx = this.getCurrentChapterIndex();
             this.cache.scheduleWindowPreload(idx);
             if (this.lastReportedPercent >= 0.72) {
@@ -314,6 +406,9 @@ export class StageManager {
                     this.detachReanchorListeners();
                 }
                 if (!this.isReanchorValid(token, capturedChapter, capturedEpoch)) return;
+                if (!isPaged()) {
+                    this.recomputeScrollChapterBoundaries();
+                }
                 this.scrollToBlock(anchorBlockIndex);
             });
         };
@@ -398,8 +493,14 @@ export class StageManager {
         this.scrollRafHandle = scheduleFrame(() => {
             this.scrollRafHandle = null;
             if (epoch !== this.stageEpoch || !this.isStageSettled()) return;
+            if (!isPaged()) {
+                this.handleSeamlessScrollTick(this.scrollLayout.getCurrentLogicalOffset());
+            }
             this.checkScrollState();
         });
+        if (!isPaged()) {
+            this.scheduleReadingAnchorCapture();
+        }
     };
 
     private onResizeDebounced = (): void => {
@@ -412,6 +513,11 @@ export class StageManager {
             this.pagedLayout.markDirty();
             this.scrollLayout.markDirty();
             this.getActiveLayoutEngine().updateMetrics();
+            if (!isPaged()) {
+                this.recomputeScrollChapterBoundaries();
+                this.restoreReadingAnchor();
+                this.handleSeamlessScrollTick(this.scrollLayout.getCurrentLogicalOffset());
+            }
             invalidateAutoScrollMetrics();
             this.checkScrollState();
         });
@@ -424,32 +530,24 @@ export class StageManager {
 
     private observeActiveSectionResize(section: HTMLElement | null): void {
         if (this.observedSection === section) return;
-        this.sectionResizeObserver?.disconnect();
-        this.observedSection = section;
-        this.observedSectionExtent = 0;
-        if (!section || typeof ResizeObserver === 'undefined') return;
-        if (!this.sectionResizeObserver) {
-            this.sectionResizeObserver = new ResizeObserver((entries) => {
-                const entry = entries[entries.length - 1];
-                if (!entry) return;
-                const nextExtent = isVerticalWriting()
-                    ? entry.contentRect.width
-                    : entry.contentRect.height;
-                if (nextExtent <= 0) return;
-                const prevExtent = this.observedSectionExtent;
-                this.observedSectionExtent = nextExtent;
-                if (prevExtent > 0 && Math.abs(nextExtent - prevExtent) <= 1) return;
-                if (!this.isStageSettled() || isPaged() || this.reanchorPending) return;
-                this.onResizeDebounced();
-            });
+        if (this.observedSection) {
+            this.unobserveScrollSection(this.observedSection);
         }
-        this.sectionResizeObserver.observe(section);
+        this.observedSection = section;
+        if (!section) return;
+        this.observeScrollSection(section);
     }
 
     onTypographyChanged(styleClasses?: readonly string[]): void {
-        const section = this.resolveActiveSection();
-        if (section && styleClasses) {
-            annotateSectionIfEnabled(section, styleClasses);
+        if (styleClasses) {
+            if (!isPaged() && this.scrollChapters.length > 0) {
+                for (const entry of this.scrollChapters) {
+                    annotateSectionIfEnabled(entry.section, styleClasses);
+                }
+            } else {
+                const section = this.resolveActiveSection();
+                if (section) annotateSectionIfEnabled(section, styleClasses);
+            }
         }
         if (!this.hasMountedStage()) return;
         this.pagedLayout.markDirty();
@@ -460,6 +558,9 @@ export class StageManager {
         this.typographyRafHandle = scheduleFrame(() => {
             this.typographyRafHandle = null;
             if (epoch !== this.stageEpoch || !this.isStageSettled() || this.reanchorPending) return;
+            if (!isPaged()) {
+                this.recomputeScrollChapterBoundaries();
+            }
             this.getVisibleBlockIndex();
             this.checkScrollState();
         });
@@ -540,6 +641,33 @@ export class StageManager {
         this.getActiveLayoutEngine().seekInChapter(progress, page, true);
     }
 
+    private getMountedHighlightSections(): SearchHighlightSection[] {
+        if (!isPaged() && this.scrollChapters.length > 0) {
+            const activeBlocks = this.getActiveLayoutEngine().getCachedBlocks();
+            return this.scrollChapters.map((entry) => ({
+                section: entry.section,
+                chapterIndex: entry.chapterIndex,
+                blocks: entry.section === this.activeSection ? activeBlocks : undefined
+            }));
+        }
+        const chapterIdx = this.getCurrentChapterIndex();
+        const section = this.resolveActiveSection(chapterIdx);
+        if (!section) return [];
+        return [{
+            section,
+            chapterIndex: chapterIdx,
+            blocks: this.getActiveLayoutEngine().getCachedBlocks()
+        }];
+    }
+
+    private findMountedSection(chapterIndex: number): HTMLElement | null {
+        if (!isPaged() && this.scrollChapters.length > 0) {
+            return this.scrollChapters.find((entry) => entry.chapterIndex === chapterIndex)?.section ?? null;
+        }
+        if (chapterIndex !== this.getCurrentChapterIndex()) return null;
+        return this.resolveActiveSection(chapterIndex);
+    }
+
     setSearchHighlights(target: SearchHighlightTarget): void {
         this.searchHighlightTarget = target;
         if (!target.query.trim()) {
@@ -547,15 +675,13 @@ export class StageManager {
             this.activeSearchAnchor = null;
             return;
         }
-        const chapterIdx = this.getCurrentChapterIndex();
-        const currentSection = this.resolveActiveSection(chapterIdx);
-        if (!currentSection) {
+        const sections = this.getMountedHighlightSections();
+        if (sections.length === 0) {
             clearSearchHighlights();
             this.activeSearchAnchor = null;
             return;
         }
-        const cachedBlocks = this.getActiveLayoutEngine().getCachedBlocks();
-        this.activeSearchAnchor = applySearchHighlightsToSection(currentSection, chapterIdx, target, cachedBlocks).activeAnchor;
+        this.activeSearchAnchor = applySearchHighlightsToSections(sections, target).activeAnchor;
     }
 
     setTtsHighlight(target: TtsHighlightTarget): void {
@@ -566,20 +692,21 @@ export class StageManager {
             return;
         }
         this.ttsHighlightTarget = target;
-        const chapterIdx = this.getCurrentChapterIndex();
-        const currentSection = this.resolveActiveSection(chapterIdx);
-        if (!currentSection || chapterIdx !== target.chapterIndex) {
+        const targetSection = this.findMountedSection(target.chapterIndex);
+        if (!targetSection) {
             clearTtsHighlight();
             this.activeTtsAnchor = null;
             return;
         }
-        const cachedBlocks = this.getActiveLayoutEngine().getCachedBlocks();
-        const anchor = applyTtsHighlightToSection(currentSection, chapterIdx, target, cachedBlocks);
+        const cachedBlocks = targetSection === this.activeSection
+            ? this.getActiveLayoutEngine().getCachedBlocks()
+            : undefined;
+        const anchor = applyTtsHighlightToSection(targetSection, target.chapterIndex, target, cachedBlocks);
         this.activeTtsAnchor = anchor;
         if (anchor && target.autoScroll && this.isStageSettled()) {
             const rect = anchor.getClientRect();
             if (rect) {
-                this.getActiveLayoutEngine().ensureRectVisible?.(rect, anchor.blockIndex, chapterIdx);
+                this.getActiveLayoutEngine().ensureRectVisible?.(rect, anchor.blockIndex, target.chapterIndex);
             }
         }
     }
@@ -588,27 +715,33 @@ export class StageManager {
         if (!section) {
             this.activeSearchAnchor = null;
             this.activeTtsAnchor = null;
+            clearSearchHighlights();
+            clearTtsHighlight();
             return null;
         }
-        const cachedBlocks = this.getActiveLayoutEngine().getCachedBlocks();
-        if (this.searchHighlightTarget?.query.trim()) {
-            this.activeSearchAnchor = applySearchHighlightsToSection(
-                section,
-                chapterIndex,
-                this.searchHighlightTarget,
-                cachedBlocks
-            ).activeAnchor;
+        const sections = this.getMountedHighlightSections();
+        if (this.searchHighlightTarget?.query.trim() && sections.length > 0) {
+            this.activeSearchAnchor = applySearchHighlightsToSections(sections, this.searchHighlightTarget).activeAnchor;
         } else {
             this.activeSearchAnchor = null;
             clearSearchHighlights();
         }
-        if (this.ttsHighlightTarget && this.ttsHighlightTarget.chapterIndex === chapterIndex) {
-            this.activeTtsAnchor = applyTtsHighlightToSection(
-                section,
-                chapterIndex,
-                this.ttsHighlightTarget,
-                cachedBlocks
-            );
+        if (this.ttsHighlightTarget) {
+            const targetSection = this.findMountedSection(this.ttsHighlightTarget.chapterIndex);
+            if (targetSection) {
+                const cachedBlocks = targetSection === this.activeSection
+                    ? this.getActiveLayoutEngine().getCachedBlocks()
+                    : undefined;
+                this.activeTtsAnchor = applyTtsHighlightToSection(
+                    targetSection,
+                    this.ttsHighlightTarget.chapterIndex,
+                    this.ttsHighlightTarget,
+                    cachedBlocks
+                );
+            } else {
+                this.activeTtsAnchor = null;
+                clearTtsHighlight();
+            }
         } else {
             this.activeTtsAnchor = null;
             clearTtsHighlight();
@@ -634,6 +767,850 @@ export class StageManager {
 
     scheduleWindowPreload(centerIndex: number): void {
         this.cache.scheduleWindowPreload(centerIndex);
+    }
+
+    private resetSeamlessScrollState(): void {
+        this.seamlessGeneration += 1;
+        this.seamlessNextLoadPromise = null;
+        this.seamlessNextLoadIndex = -1;
+        this.seamlessPrevLoadPromise = null;
+        this.seamlessPrevLoadIndex = -1;
+        this.seamlessFailedChapterIndex = -1;
+        this.seamlessFailedDirection = 'next';
+        this.seamlessRetryInFlight = false;
+        this.seamlessPausedForError = false;
+        this.lastRecycledLeadingChapterIndex = -1;
+        this.lastSeamlessOffset = 0;
+        this.hideSeamlessRetryBanner();
+        this.clearScrollChapterAssets();
+        this.clearObservedImages();
+        this.clearObservedSections();
+        this.scrollChapters = [];
+        this.readingAnchor = null;
+        if (this.seamlessAnchorCaptureTimer !== null) {
+            clearTimeout(this.seamlessAnchorCaptureTimer);
+            this.seamlessAnchorCaptureTimer = null;
+        }
+        this.scrollLayout.clearChapterBoundaries();
+    }
+
+    private getScrollChapterEntry(chapterIndex: number): ScrollChapterEntry | null {
+        return this.scrollChapters.find((entry) => entry.chapterIndex === chapterIndex) ?? null;
+    }
+
+    private measureSectionLogicalTop(section: HTMLElement, offset: number): number {
+        const rect = section.getBoundingClientRect();
+        if (isVerticalWriting()) {
+            return offset + (getViewportWidth() - rect.right);
+        }
+        return offset + rect.top;
+    }
+
+    private measureSectionLogicalExtent(section: HTMLElement): number {
+        const rect = section.getBoundingClientRect();
+        if (isVerticalWriting()) {
+            return Math.max(rect.width, section.offsetWidth || 0);
+        }
+        return Math.max(rect.height, section.offsetHeight || 0);
+    }
+
+    private recomputeScrollChapterBoundaries(): boolean {
+        if (isPaged() || this.scrollChapters.length === 0) return false;
+        const offset = this.scrollLayout.readDocumentLogicalOffset();
+        const viewportWidth = isVerticalWriting() ? getViewportWidth() : 0;
+        let changed = false;
+        for (const entry of this.scrollChapters) {
+            const rect = entry.section.getBoundingClientRect();
+            const top = isVerticalWriting() ? offset + (viewportWidth - rect.right) : offset + rect.top;
+            const height = isVerticalWriting()
+                ? Math.max(rect.width, entry.section.offsetWidth || 0)
+                : Math.max(rect.height, entry.section.offsetHeight || 0);
+            if (Math.abs(entry.top - top) > 0.5 || Math.abs(entry.height - height) > 0.5) {
+                changed = true;
+            }
+            entry.top = top;
+            entry.height = height;
+        }
+        this.updateScrollLayoutBoundaries();
+        return changed;
+    }
+
+    private updateScrollLayoutBoundaries(): void {
+        this.scrollLayout.setChapterBoundaries(this.scrollChapters.map((entry) => ({
+            chapterIndex: entry.chapterIndex,
+            section: entry.section,
+            top: entry.top,
+            height: entry.height
+        })));
+        this.scrollLayout.updateMetrics();
+    }
+
+    private syncScrollBodyClasses(): void {
+        if (typeof document === 'undefined' || !document.body) return;
+        const classes = new Set<string>();
+        for (const entry of this.scrollChapters) {
+            for (const cls of entry.bundle.bodyClasses) {
+                if (cls) classes.add(cls);
+            }
+        }
+        syncBodyClasses(Array.from(classes), LAYOUT_MANAGED_CLASSES);
+    }
+
+    private handleSeamlessScrollTick(offset: number): void {
+        if (!this.isStageSettled() || isPaged() || this.scrollChapters.length === 0) return;
+        this.updateActiveScrollChapter(offset);
+        const removedLeading = this.recycleOffscreenScrollChapters(offset, 2);
+        const currentOffset = this.scrollLayout.getCurrentLogicalOffset();
+        if (!removedLeading && currentOffset < this.lastSeamlessOffset - 1) {
+            this.lastRecycledLeadingChapterIndex = -1;
+        }
+        this.lastSeamlessOffset = currentOffset;
+        this.maybePreloadNextScrollChapter(currentOffset);
+        if (!removedLeading) {
+            this.maybePreloadPreviousScrollChapter(currentOffset);
+        }
+    }
+
+    private updateActiveScrollChapter(offset: number): void {
+        if (this.scrollChapters.length === 0) return;
+        const viewportExtent = this.scrollLayout.getCachedViewportExtent();
+        const boundaryLine = offset + viewportExtent / 3;
+        let active = this.scrollChapters[0];
+        for (let i = 0; i < this.scrollChapters.length; i++) {
+            const entry = this.scrollChapters[i];
+            if (entry.top <= boundaryLine + SCROLL_CHAPTER_GAP_TOLERANCE_PX) {
+                active = entry;
+            } else {
+                break;
+            }
+        }
+        if (active.chapterIndex === this.currentChapterIndex && this.activeSection === active.section) return;
+        this.currentChapterIndex = active.chapterIndex;
+        this.activeSection = active.section;
+        this.scrollLayout.setActiveChapter(active.chapterIndex, active.section, true);
+        this.lastReportedPercent = 0;
+        const url = getMetadata().chapterUrls[active.chapterIndex];
+        if (url && typeof window !== 'undefined' && window.history?.replaceState) {
+            window.history.replaceState(null, '', url);
+        }
+        this.syncHighlightsForSection(active.section, active.chapterIndex);
+        Bridge.notifyChapterActivated(active.chapterIndex);
+        this.checkScrollState(true);
+        this.captureReadingAnchor(this.scrollLayout.getLastVisibleBlockIndex());
+    }
+
+    private maybePreloadNextScrollChapter(offset: number): void {
+        if (this.scrollChapters.length === 0) return;
+        const meta = getMetadata();
+        const lastEntry = this.scrollChapters[this.scrollChapters.length - 1];
+        const nextIndex = lastEntry.chapterIndex + 1;
+        if (nextIndex < meta.minChapterIndex || nextIndex >= meta.totalChapters) return;
+        if (this.scrollChapters.some((entry) => entry.chapterIndex === nextIndex)) return;
+        if (this.seamlessFailedChapterIndex === nextIndex && this.seamlessFailedDirection === 'next') return;
+        if (this.seamlessNextLoadPromise && this.seamlessNextLoadIndex === nextIndex) return;
+
+        const viewportExtent = this.scrollLayout.getCachedViewportExtent();
+        const remaining = lastEntry.top + lastEntry.height - offset;
+        let shouldPreload = remaining <= viewportExtent * SCROLL_PRELOAD_SCREENS;
+        if (!shouldPreload && isAutoScrollEnabled()) {
+            const speed = getAutoScrollSpeedPxPerSecond();
+            if (speed > 0 && remaining / speed <= SCROLL_PRELOAD_SECONDS) {
+                shouldPreload = true;
+            }
+        }
+        if (!shouldPreload) return;
+
+        const cached = this.cache.get(nextIndex);
+        if (cached) {
+            this.tryAppendScrollChapter(nextIndex, cached);
+            return;
+        }
+        void this.ensureNextScrollChapterLoaded(nextIndex);
+    }
+
+    private maybePreloadPreviousScrollChapter(offset: number): void {
+        if (this.scrollChapters.length === 0 || isAutoScrollDriving()) return;
+        const meta = getMetadata();
+        const firstEntry = this.scrollChapters[0];
+        const prevIndex = firstEntry.chapterIndex - 1;
+        if (prevIndex < meta.minChapterIndex || prevIndex >= meta.totalChapters) return;
+        if (this.scrollChapters.some((entry) => entry.chapterIndex === prevIndex)) return;
+        if (prevIndex === this.lastRecycledLeadingChapterIndex) return;
+        if (this.seamlessFailedChapterIndex === prevIndex && this.seamlessFailedDirection === 'prev') return;
+        if (this.seamlessPrevLoadPromise && this.seamlessPrevLoadIndex === prevIndex) return;
+
+        const viewportExtent = this.scrollLayout.getCachedViewportExtent();
+        const remaining = offset - firstEntry.top;
+        if (remaining > viewportExtent * SCROLL_PRELOAD_SCREENS) return;
+
+        const cached = this.cache.get(prevIndex);
+        if (cached) {
+            this.tryPrependScrollChapter(prevIndex, cached);
+            return;
+        }
+        void this.ensurePreviousScrollChapterLoaded(prevIndex);
+    }
+
+    private ensureNextScrollChapterLoaded(nextIndex: number): Promise<void> {
+        if (this.seamlessNextLoadPromise && this.seamlessNextLoadIndex === nextIndex) {
+            return this.seamlessNextLoadPromise;
+        }
+        const meta = getMetadata();
+        if (nextIndex < meta.minChapterIndex || nextIndex >= meta.totalChapters) return Promise.resolve();
+        if (this.scrollChapters.some((entry) => entry.chapterIndex === nextIndex)) return Promise.resolve();
+        const generation = this.seamlessGeneration;
+        const epoch = this.stageEpoch;
+        const url = meta.chapterUrls[nextIndex] ?? undefined;
+        this.seamlessNextLoadIndex = nextIndex;
+        const promise = this.cache.loadChapter(nextIndex, url)
+            .then((bundle) => {
+                if (generation !== this.seamlessGeneration || epoch !== this.stageEpoch) return;
+                if (isPaged()) return;
+                if (!bundle) {
+                    throw new Error('Chapter bundle load failed');
+                }
+                this.tryAppendScrollChapter(nextIndex, bundle);
+            })
+            .catch((err: unknown) => {
+                if (generation !== this.seamlessGeneration || epoch !== this.stageEpoch) return;
+                this.handleSeamlessChapterLoadFailure(nextIndex, 'next', err);
+            })
+            .finally(() => {
+                if (this.seamlessNextLoadPromise === promise) {
+                    this.seamlessNextLoadPromise = null;
+                    this.seamlessNextLoadIndex = -1;
+                }
+            });
+        this.seamlessNextLoadPromise = promise;
+        return promise;
+    }
+
+    private ensurePreviousScrollChapterLoaded(prevIndex: number): Promise<void> {
+        if (this.seamlessPrevLoadPromise && this.seamlessPrevLoadIndex === prevIndex) {
+            return this.seamlessPrevLoadPromise;
+        }
+        const meta = getMetadata();
+        if (prevIndex < meta.minChapterIndex || prevIndex >= meta.totalChapters) return Promise.resolve();
+        if (this.scrollChapters.some((entry) => entry.chapterIndex === prevIndex)) return Promise.resolve();
+        const generation = this.seamlessGeneration;
+        const epoch = this.stageEpoch;
+        const url = meta.chapterUrls[prevIndex] ?? undefined;
+        this.seamlessPrevLoadIndex = prevIndex;
+        const promise = this.cache.loadChapter(prevIndex, url)
+            .then((bundle) => {
+                if (generation !== this.seamlessGeneration || epoch !== this.stageEpoch) return;
+                if (isPaged()) return;
+                if (!bundle) {
+                    throw new Error('Chapter bundle load failed');
+                }
+                this.tryPrependScrollChapter(prevIndex, bundle);
+            })
+            .catch((err: unknown) => {
+                if (generation !== this.seamlessGeneration || epoch !== this.stageEpoch) return;
+                this.handleSeamlessChapterLoadFailure(prevIndex, 'prev', err);
+            })
+            .finally(() => {
+                if (this.seamlessPrevLoadPromise === promise) {
+                    this.seamlessPrevLoadPromise = null;
+                    this.seamlessPrevLoadIndex = -1;
+                }
+            });
+        this.seamlessPrevLoadPromise = promise;
+        return promise;
+    }
+
+    private prepareScrollChapterSection(section: HTMLElement, bundle: ChapterBundlePayload): void {
+        unwrapMultiImagePages(section);
+        section.style.transform = '';
+        section.style.opacity = '1';
+        if (bundle.isFixedLayout && bundle.viewportWidth && bundle.viewportHeight) {
+            section.classList?.add('mr-fixed-layout');
+            section.setAttribute('data-fixed-width', `${bundle.viewportWidth}`);
+            section.setAttribute('data-fixed-height', `${bundle.viewportHeight}`);
+            this.updateFixedLayoutScale(section);
+        } else {
+            annotateSectionIfEnabled(section, readerStore.getState().typography.styleClasses);
+        }
+    }
+
+    private tryAppendScrollChapter(nextIndex: number, bundle: ChapterBundlePayload): void {
+        if (isPaged() || !this.isStageSettled()) return;
+        if (this.scrollChapters.some((entry) => entry.chapterIndex === nextIndex)) return;
+        if (this.scrollChapters.length >= MAX_MOUNTED_SCROLL_CHAPTERS) {
+            const offset = this.scrollLayout.getCurrentLogicalOffset();
+            this.recycleOffscreenScrollChapters(offset, 2);
+            if (this.scrollChapters.length >= MAX_MOUNTED_SCROLL_CHAPTERS) {
+                const viewportExtent = this.scrollLayout.getCachedViewportExtent();
+                const lastEntry = this.scrollChapters[this.scrollChapters.length - 1];
+                const needsMoreContent = lastEntry.top + lastEntry.height - offset <= viewportExtent;
+                if (!needsMoreContent) return;
+            }
+        }
+        const section = this.cache.takePreparedSection(nextIndex) ?? parseChapterSection(bundle, nextIndex);
+        if (!section) {
+            this.handleSeamlessChapterLoadFailure(nextIndex, 'next', new Error('Chapter section parse failed'));
+            return;
+        }
+        this.prepareScrollChapterSection(section, bundle);
+        this.applyScrollChapterAssets(nextIndex, bundle.externalCssUrls, bundle.inlineCss);
+        document.body.appendChild(section);
+        const entry: ScrollChapterEntry = {
+            chapterIndex: nextIndex,
+            section,
+            bundle,
+            top: 0,
+            height: 0
+        };
+        this.scrollChapters.push(entry);
+        this.syncScrollBodyClasses();
+        this.observeScrollSection(section);
+        this.observeSectionImages(section);
+        this.syncHighlightsForSection(this.activeSection, this.currentChapterIndex);
+        this.recomputeScrollChapterBoundaries();
+        this.lastSeamlessOffset = this.scrollLayout.getCurrentLogicalOffset();
+        notifyAutoScrollContentExtended();
+        this.clearSeamlessFailureIfMatches(nextIndex, 'next');
+        this.checkScrollState();
+    }
+
+    private tryPrependScrollChapter(prevIndex: number, bundle: ChapterBundlePayload): void {
+        if (isPaged() || !this.isStageSettled()) return;
+        if (this.scrollChapters.some((entry) => entry.chapterIndex === prevIndex)) return;
+        if (this.scrollChapters.length >= MAX_MOUNTED_SCROLL_CHAPTERS) {
+            const offset = this.scrollLayout.getCurrentLogicalOffset();
+            this.recycleOffscreenScrollChapters(offset, 2);
+            if (this.scrollChapters.length >= MAX_MOUNTED_SCROLL_CHAPTERS) {
+                const viewportExtent = this.scrollLayout.getCachedViewportExtent();
+                const first = this.scrollChapters[0];
+                const needsMoreContent = offset - first.top <= viewportExtent;
+                if (!needsMoreContent) return;
+            }
+        }
+        const firstEntry = this.scrollChapters[0];
+        if (!firstEntry) return;
+        const section = this.cache.takePreparedSection(prevIndex) ?? parseChapterSection(bundle, prevIndex);
+        if (!section) {
+            this.handleSeamlessChapterLoadFailure(prevIndex, 'prev', new Error('Chapter section parse failed'));
+            return;
+        }
+        const oldFirstTop = firstEntry.top;
+        const oldOffset = this.scrollLayout.getCurrentLogicalOffset();
+        this.prepareScrollChapterSection(section, bundle);
+        this.applyScrollChapterAssets(prevIndex, bundle.externalCssUrls, bundle.inlineCss);
+        document.body.insertBefore(section, firstEntry.section);
+        const entry: ScrollChapterEntry = {
+            chapterIndex: prevIndex,
+            section,
+            bundle,
+            top: 0,
+            height: 0
+        };
+        this.scrollChapters.unshift(entry);
+        this.syncScrollBodyClasses();
+        this.observeScrollSection(section);
+        this.observeSectionImages(section);
+        this.syncHighlightsForSection(this.activeSection, this.currentChapterIndex);
+        this.recomputeScrollChapterBoundaries();
+        const delta = firstEntry.top - oldFirstTop;
+        if (Math.abs(delta) > 0.5) {
+            const newOffset = Math.max(0, oldOffset + delta);
+            this.scrollLayout.setLogicalOffsetInstant(newOffset, false);
+            if (isAutoScrollEnabled()) shiftAutoScrollOffset(delta);
+            invalidateAutoScrollMetrics();
+            this.scrollLayout.updateMetrics();
+            this.lastSeamlessOffset = newOffset;
+        }
+        if (prevIndex === this.lastRecycledLeadingChapterIndex) {
+            this.lastRecycledLeadingChapterIndex = -1;
+        }
+        this.clearSeamlessFailureIfMatches(prevIndex, 'prev');
+        this.checkScrollState();
+    }
+
+    private handleSeamlessChapterLoadFailure(
+        chapterIndex: number,
+        direction: 'next' | 'prev',
+        error: unknown
+    ): void {
+        if (isPaged()) return;
+        this.seamlessFailedChapterIndex = chapterIndex;
+        this.seamlessFailedDirection = direction;
+        const message = error instanceof Error ? error.message : String(error);
+        this.showSeamlessRetryBanner(chapterIndex, direction, message);
+        if (isAutoScrollEnabled() && !isAutoScrollPaused()) {
+            const offset = getAutoScrollOffset();
+            const maxOffset = this.scrollLayout.getMetrics().maxScroll;
+            if (offset >= maxOffset - 1) {
+                this.seamlessPausedForError = true;
+                pauseAutoScrollForChapterError();
+            }
+        }
+    }
+
+    private clearSeamlessFailureIfMatches(chapterIndex: number, direction: 'next' | 'prev'): void {
+        if (this.seamlessFailedChapterIndex !== chapterIndex || this.seamlessFailedDirection !== direction) return;
+        this.seamlessFailedChapterIndex = -1;
+        this.hideSeamlessRetryBanner();
+        if (this.seamlessPausedForError) {
+            this.seamlessPausedForError = false;
+            if (isAutoScrollEnabled() && isAutoScrollPaused()) {
+                resumeAutoScrollAfterError();
+            }
+        }
+    }
+
+    private showSeamlessRetryBanner(chapterIndex: number, direction: 'next' | 'prev', message: string): void {
+        if (typeof document === 'undefined' || !document.body) return;
+        if (!this.seamlessRetryBanner) {
+            const banner = document.createElement('div');
+            banner.setAttribute('data-mr-retry-banner', 'true');
+            banner.style.cssText = [
+                'position:fixed',
+                'left:50%',
+                'bottom:96px',
+                'transform:translateX(-50%)',
+                'z-index:2147483646',
+                'display:flex',
+                'align-items:center',
+                'gap:12px',
+                'padding:10px 16px',
+                'border-radius:16px',
+                'background:var(--reader-bg, #ffffff)',
+                'color:var(--reader-fg, #111111)',
+                'border:1px solid color-mix(in srgb, var(--reader-fg, #111111) 20%, transparent)',
+                'box-shadow:0 4px 16px rgba(0,0,0,0.18)',
+                'font-size:14px',
+                'line-height:1.4',
+                'max-width:calc(100vw - 32px)',
+                'box-sizing:border-box'
+            ].join(';');
+            const text = document.createElement('span');
+            text.setAttribute('data-mr-retry-text', 'true');
+            const button = document.createElement('button');
+            button.setAttribute('type', 'button');
+            button.setAttribute('data-mr-retry-button', 'true');
+            button.textContent = '重试';
+            button.style.cssText = [
+                'border:none',
+                'border-radius:999px',
+                'padding:6px 14px',
+                'background:var(--reader-fg, #111111)',
+                'color:var(--reader-bg, #ffffff)',
+                'font-size:14px',
+                'font-weight:600',
+                'cursor:pointer'
+            ].join(';');
+            const retry = (event: Event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                this.retrySeamlessChapter();
+            };
+            button.addEventListener('click', retry);
+            button.addEventListener('touchend', retry, { passive: false });
+            banner.appendChild(text);
+            banner.appendChild(button);
+            document.body.appendChild(banner);
+            this.seamlessRetryBanner = banner;
+            this.seamlessRetryTextEl = text;
+        }
+        const label = direction === 'next' ? '下一章加载失败' : '上一章加载失败';
+        if (this.seamlessRetryTextEl) {
+            this.seamlessRetryTextEl.textContent = `${label} · 点击重试`;
+        }
+        this.seamlessRetryBanner.setAttribute('data-mr-retry-chapter', `${chapterIndex}`);
+        this.seamlessRetryBanner.setAttribute('data-mr-retry-direction', direction);
+        this.seamlessRetryBanner.setAttribute('title', message);
+    }
+
+    private hideSeamlessRetryBanner(): void {
+        this.seamlessRetryBanner?.remove();
+        this.seamlessRetryBanner = null;
+        this.seamlessRetryTextEl = null;
+    }
+
+    private retrySeamlessChapter(): void {
+        if (this.seamlessRetryInFlight) return;
+        const chapterIndex = this.seamlessFailedChapterIndex;
+        const direction = this.seamlessFailedDirection;
+        if (chapterIndex < 0) return;
+        this.seamlessRetryInFlight = true;
+        const clear = () => {
+            this.seamlessRetryInFlight = false;
+        };
+        if (direction === 'next') {
+            void this.ensureNextScrollChapterLoaded(chapterIndex).finally(clear);
+        } else {
+            void this.ensurePreviousScrollChapterLoaded(chapterIndex).finally(clear);
+        }
+    }
+
+    private handleAutoScrollDocumentEnd(): void {
+        if (isPaged() || this.scrollChapters.length === 0) {
+            finishAutoScrollAtEnd();
+            return;
+        }
+        const meta = getMetadata();
+        const lastEntry = this.scrollChapters[this.scrollChapters.length - 1];
+        const nextIndex = lastEntry.chapterIndex + 1;
+        if (nextIndex >= meta.totalChapters) {
+            finishAutoScrollAtEnd();
+            return;
+        }
+        if (this.seamlessFailedChapterIndex === nextIndex && this.seamlessFailedDirection === 'next') {
+            this.seamlessPausedForError = true;
+            pauseAutoScrollForChapterError();
+            this.showSeamlessRetryBanner(nextIndex, 'next', '');
+            return;
+        }
+        const cached = this.cache.get(nextIndex);
+        if (cached) {
+            this.tryAppendScrollChapter(nextIndex, cached);
+            return;
+        }
+        void this.ensureNextScrollChapterLoaded(nextIndex);
+    }
+
+    private recycleOffscreenScrollChapters(offset: number, keepCount: number): boolean {
+        if (isPaged() || this.scrollChapters.length <= keepCount) return false;
+        const viewportExtent = this.scrollLayout.getCachedViewportExtent();
+        let removedLeading = false;
+        while (this.scrollChapters.length > keepCount) {
+            const first = this.scrollChapters[0];
+            if (first.chapterIndex === this.currentChapterIndex) break;
+            if (first.top + first.height > offset + SCROLL_CHAPTER_GAP_TOLERANCE_PX) break;
+            this.removeLeadingScrollChapter(first, offset);
+            removedLeading = true;
+            offset = this.scrollLayout.getCurrentLogicalOffset();
+        }
+        while (this.scrollChapters.length > keepCount) {
+            const last = this.scrollChapters[this.scrollChapters.length - 1];
+            if (last.chapterIndex === this.currentChapterIndex) break;
+            if (last.top < offset + viewportExtent - SCROLL_CHAPTER_GAP_TOLERANCE_PX) break;
+            this.removeTrailingScrollChapter(last);
+        }
+        return removedLeading;
+    }
+
+    private removeLeadingScrollChapter(entry: ScrollChapterEntry, offset: number): void {
+        const index = this.scrollChapters.indexOf(entry);
+        if (index < 0) return;
+        const nextEntry = this.scrollChapters[index + 1] ?? null;
+        const oldNextTop = nextEntry ? nextEntry.top : entry.top + entry.height;
+        this.detachScrollChapter(entry);
+        this.scrollChapters.splice(index, 1);
+        this.syncScrollBodyClasses();
+        this.syncHighlightsForSection(this.activeSection, this.currentChapterIndex);
+        if (!nextEntry) {
+            this.updateScrollLayoutBoundaries();
+            return;
+        }
+        const offsetAfterRemoval = this.scrollLayout.readDocumentLogicalOffset();
+        const newNextTop = this.measureSectionLogicalTop(nextEntry.section, offsetAfterRemoval);
+        const delta = newNextTop - oldNextTop;
+        for (const item of this.scrollChapters) {
+            item.top += delta;
+        }
+        const newOffset = Math.max(0, offset + delta);
+        this.scrollLayout.setLogicalOffsetInstant(newOffset, false);
+        if (isAutoScrollEnabled()) shiftAutoScrollOffset(delta);
+        invalidateAutoScrollMetrics();
+        this.updateScrollLayoutBoundaries();
+        this.lastRecycledLeadingChapterIndex = entry.chapterIndex;
+        this.lastSeamlessOffset = newOffset;
+    }
+
+    private removeTrailingScrollChapter(entry: ScrollChapterEntry): void {
+        const index = this.scrollChapters.indexOf(entry);
+        if (index < 0) return;
+        this.detachScrollChapter(entry);
+        this.scrollChapters.splice(index, 1);
+        this.syncScrollBodyClasses();
+        this.syncHighlightsForSection(this.activeSection, this.currentChapterIndex);
+        invalidateAutoScrollMetrics();
+        this.updateScrollLayoutBoundaries();
+    }
+
+    private detachScrollChapter(entry: ScrollChapterEntry): void {
+        this.cleanupSectionImages(entry.section);
+        this.unobserveScrollSection(entry.section);
+        this.removeScrollChapterAssets(entry.chapterIndex);
+        entry.section.remove();
+    }
+
+    private applyScrollChapterAssets(
+        chapterIndex: number,
+        externalCssUrls: readonly string[],
+        inlineCss: string
+    ): void {
+        if (typeof document === 'undefined' || !document.head) return;
+        const chapterStyleEl = document.getElementById('mr-chapter-style') as HTMLStyleElement | null;
+        for (const href of externalCssUrls) {
+            if (!href) continue;
+            let entry = this.scrollExternalCssRefs.get(href);
+            if (!entry) {
+                const link = document.createElement('link');
+                link.setAttribute('rel', 'stylesheet');
+                link.setAttribute('href', href);
+                link.setAttribute('data-mr-chapter-css', 'true');
+                link.addEventListener?.('load', this.onExternalAssetSettled, { once: true });
+                if (chapterStyleEl && chapterStyleEl.parentNode === document.head && typeof document.head.insertBefore === 'function') {
+                    document.head.insertBefore(link, chapterStyleEl);
+                } else {
+                    document.head.appendChild(link);
+                }
+                entry = { link, chapters: new Set<number>() };
+                this.scrollExternalCssRefs.set(href, entry);
+            }
+            entry.chapters.add(chapterIndex);
+        }
+        let styleEl = this.scrollInlineStyles.get(chapterIndex);
+        if (inlineCss) {
+            if (!styleEl) {
+                styleEl = document.createElement('style');
+                styleEl.setAttribute('data-mr-chapter-css-for', `${chapterIndex}`);
+                document.head.appendChild(styleEl);
+                this.scrollInlineStyles.set(chapterIndex, styleEl);
+            }
+            styleEl.textContent = inlineCss;
+        } else if (styleEl) {
+            styleEl.remove();
+            this.scrollInlineStyles.delete(chapterIndex);
+        }
+    }
+
+    private removeScrollChapterAssets(chapterIndex: number): void {
+        const styleEl = this.scrollInlineStyles.get(chapterIndex);
+        if (styleEl) {
+            styleEl.remove();
+            this.scrollInlineStyles.delete(chapterIndex);
+        }
+        for (const [href, entry] of Array.from(this.scrollExternalCssRefs.entries())) {
+            if (!entry.chapters.delete(chapterIndex)) continue;
+            if (entry.chapters.size === 0) {
+                entry.link.remove();
+                this.scrollExternalCssRefs.delete(href);
+            }
+        }
+    }
+
+    private clearScrollChapterAssets(): void {
+        for (const styleEl of this.scrollInlineStyles.values()) {
+            styleEl.remove();
+        }
+        this.scrollInlineStyles.clear();
+        for (const entry of this.scrollExternalCssRefs.values()) {
+            entry.link.remove();
+        }
+        this.scrollExternalCssRefs.clear();
+    }
+
+    private ensureSectionResizeObserver(): ResizeObserver | null {
+        if (typeof ResizeObserver === 'undefined') return null;
+        if (!this.sectionResizeObserver) {
+            this.sectionResizeObserver = new ResizeObserver((entries) => {
+                const entry = entries[entries.length - 1];
+                if (!entry) return;
+                const target = (entry.target as HTMLElement | undefined) ?? this.observedSection;
+                if (!target) return;
+                const nextExtent = isVerticalWriting()
+                    ? entry.contentRect.width
+                    : entry.contentRect.height;
+                if (nextExtent <= 0) return;
+                const prevExtent = this.observedSectionExtents.get(target) ?? 0;
+                this.observedSectionExtents.set(target, nextExtent);
+                if (prevExtent > 0 && Math.abs(nextExtent - prevExtent) <= 1) return;
+                if (!this.isStageSettled() || isPaged() || this.reanchorPending) return;
+                if (this.scrollChapters.length > 1 && this.scrollChapters.some((item) => item.section === target)) {
+                    this.handleScrollContentResized(target);
+                } else {
+                    this.onResizeDebounced();
+                }
+            });
+        }
+        return this.sectionResizeObserver;
+    }
+
+    private observeScrollSection(section: HTMLElement): void {
+        const observer = this.ensureSectionResizeObserver();
+        if (!observer) return;
+        if (!this.observedSectionExtents.has(section)) {
+            this.observedSectionExtents.set(section, 0);
+        }
+        observer.observe(section);
+    }
+
+    private unobserveScrollSection(section: HTMLElement): void {
+        this.observedSectionExtents.delete(section);
+        if (this.sectionResizeObserver && typeof this.sectionResizeObserver.unobserve === 'function') {
+            this.sectionResizeObserver.unobserve(section);
+        }
+    }
+
+    private clearObservedSections(): void {
+        for (const section of Array.from(this.observedSectionExtents.keys())) {
+            if (this.sectionResizeObserver && typeof this.sectionResizeObserver.unobserve === 'function') {
+                this.sectionResizeObserver.unobserve(section);
+            }
+        }
+        this.observedSectionExtents.clear();
+        this.observedSection = null;
+    }
+
+    private observeSectionImages(section: HTMLElement): void {
+        if (this.observedImages.has(section)) return;
+        const imgs = Array.from(section.querySelectorAll<HTMLImageElement>('img'));
+        if (imgs.length === 0) {
+            this.observedImages.set(section, []);
+            return;
+        }
+        const offset = this.scrollLayout.readDocumentLogicalOffset();
+        const viewportWidth = isVerticalWriting() ? getViewportWidth() : 0;
+        const observed: ObservedImage[] = [];
+        for (const img of imgs) {
+            const rect = img.getBoundingClientRect();
+            const top = isVerticalWriting() ? offset + (viewportWidth - rect.right) : offset + rect.top;
+            const height = isVerticalWriting() ? rect.width : rect.height;
+            const item: ObservedImage = {
+                img,
+                lastTop: top,
+                lastHeight: height,
+                cleanup: () => {}
+            };
+            const onLoad = () => this.handleScrollImageLoaded(section, item);
+            const onError = () => this.handleScrollImageLoaded(section, item);
+            img.addEventListener('load', onLoad, { once: true });
+            img.addEventListener('error', onError, { once: true });
+            item.cleanup = () => {
+                img.removeEventListener('load', onLoad);
+                img.removeEventListener('error', onError);
+            };
+            observed.push(item);
+        }
+        this.observedImages.set(section, observed);
+    }
+
+    private handleScrollImageLoaded(section: HTMLElement, item: ObservedImage): void {
+        if (!this.isStageSettled() || isPaged()) return;
+        if (!this.scrollChapters.some((entry) => entry.section === section)) return;
+        const offset = this.scrollLayout.readDocumentLogicalOffset();
+        const rect = item.img.getBoundingClientRect();
+        const viewportWidth = isVerticalWriting() ? getViewportWidth() : 0;
+        const newTop = isVerticalWriting() ? offset + (viewportWidth - rect.right) : offset + rect.top;
+        const newHeight = isVerticalWriting() ? rect.width : rect.height;
+        const oldTop = item.lastTop;
+        const delta = newHeight - item.lastHeight;
+        item.lastTop = newTop;
+        item.lastHeight = newHeight;
+        if (Math.abs(delta) <= 0.5) return;
+        const viewportExtent = this.scrollLayout.getCachedViewportExtent();
+        const readingOffset = this.scrollLayout.getCurrentLogicalOffset();
+        if (oldTop < readingOffset + viewportExtent * 0.5) {
+            const newOffset = Math.max(0, offset + delta);
+            this.scrollLayout.setLogicalOffsetInstant(newOffset, false);
+            if (isAutoScrollEnabled()) shiftAutoScrollOffset(delta);
+            invalidateAutoScrollMetrics();
+        }
+        this.recomputeScrollChapterBoundaries();
+        this.lastSeamlessOffset = this.scrollLayout.getCurrentLogicalOffset();
+        this.handleSeamlessScrollTick(this.scrollLayout.getCurrentLogicalOffset());
+        this.checkScrollState();
+    }
+
+    private cleanupSectionImages(section: HTMLElement): void {
+        const observed = this.observedImages.get(section);
+        if (!observed) return;
+        for (const item of observed) {
+            item.cleanup();
+        }
+        this.observedImages.delete(section);
+    }
+
+    private clearObservedImages(): void {
+        for (const observed of this.observedImages.values()) {
+            for (const item of observed) {
+                item.cleanup();
+            }
+        }
+        this.observedImages.clear();
+    }
+
+    private handleScrollContentResized(section: HTMLElement): void {
+        if (!this.isStageSettled() || isPaged()) return;
+        if (!this.scrollChapters.some((entry) => entry.section === section)) return;
+        const wasDriving = isAutoScrollDriving();
+        const activeEntry = this.getScrollChapterEntry(this.currentChapterIndex);
+        const oldActiveTop = activeEntry?.top ?? 0;
+        this.recomputeScrollChapterBoundaries();
+        if (activeEntry && section !== activeEntry.section) {
+            const delta = activeEntry.top - oldActiveTop;
+            if (Math.abs(delta) > 0.5) {
+                const offset = this.scrollLayout.readDocumentLogicalOffset();
+                this.scrollLayout.setLogicalOffsetInstant(Math.max(0, offset + delta), false);
+                if (isAutoScrollEnabled()) shiftAutoScrollOffset(delta);
+                invalidateAutoScrollMetrics();
+                this.scrollLayout.updateMetrics();
+            }
+        }
+        if (!wasDriving) {
+            this.restoreReadingAnchor();
+        }
+        this.lastSeamlessOffset = this.scrollLayout.getCurrentLogicalOffset();
+        invalidateAutoScrollMetrics();
+        this.handleSeamlessScrollTick(this.scrollLayout.getCurrentLogicalOffset());
+        this.checkScrollState();
+    }
+
+    private captureReadingAnchor(blockIndexOverride?: number): void {
+        if (!this.isStageSettled() || isPaged() || this.scrollChapters.length === 0) return;
+        const section = this.activeSection;
+        if (!section) return;
+        const blocks = this.scrollLayout.getCachedBlocks();
+        const blockIndex = blockIndexOverride ?? this.scrollLayout.getVisibleBlockIndex(section);
+        const block = blocks[blockIndex];
+        if (!block) return;
+        const rect = block.getBoundingClientRect();
+        const viewportOffset = isVerticalWriting() ? (getViewportWidth() - rect.right) : rect.top;
+        this.readingAnchor = {
+            chapterIndex: this.currentChapterIndex,
+            blockIndex,
+            viewportOffset
+        };
+    }
+
+    private scheduleReadingAnchorCapture(): void {
+        if (this.seamlessAnchorCaptureTimer !== null) {
+            clearTimeout(this.seamlessAnchorCaptureTimer);
+        }
+        this.seamlessAnchorCaptureTimer = setTimeout(() => {
+            this.seamlessAnchorCaptureTimer = null;
+            if (this.isStageSettled() && !isPaged() && !isAutoScrollDriving()) {
+                this.captureReadingAnchor();
+            }
+        }, SCROLL_ANCHOR_CAPTURE_DELAY_MS);
+    }
+
+    private restoreReadingAnchor(): void {
+        if (!this.isStageSettled() || isPaged() || isAutoScrollDriving()) return;
+        const anchor = this.readingAnchor;
+        if (!anchor || anchor.chapterIndex !== this.currentChapterIndex) return;
+        const blocks = this.scrollLayout.getCachedBlocks();
+        const block = blocks[anchor.blockIndex];
+        if (!block) return;
+        const offset = this.scrollLayout.readDocumentLogicalOffset();
+        const rect = block.getBoundingClientRect();
+        const logicalTop = isVerticalWriting()
+            ? offset + (getViewportWidth() - rect.right)
+            : offset + rect.top;
+        const boundary = this.scrollLayout.getActiveChapterBoundary();
+        const viewportExtent = this.scrollLayout.getCachedViewportExtent();
+        const maxOffset = boundary
+            ? boundary.top + Math.max(0, boundary.height - viewportExtent)
+            : this.scrollLayout.getMetrics().maxScroll;
+        const targetOffset = Math.min(maxOffset, Math.max(0, logicalTop - anchor.viewportOffset));
+        if (Math.abs(targetOffset - offset) > 0.5) {
+            this.scrollLayout.setLogicalOffsetInstant(targetOffset, true);
+            this.lastSeamlessOffset = targetOffset;
+        }
     }
 
     private applyChapterAssets(externalCssUrls: readonly string[], inlineCss: string): void {
@@ -682,7 +1659,13 @@ export class StageManager {
         bundle: ChapterBundlePayload,
         chapterIndex: number
     ): { section: HTMLElement; bodyClasses: string[] } {
-        this.applyChapterAssets(bundle.externalCssUrls, bundle.inlineCss);
+        this.resetSeamlessScrollState();
+        if (isPaged()) {
+            this.applyChapterAssets(bundle.externalCssUrls, bundle.inlineCss);
+        } else {
+            this.clearChapterAssets();
+            this.applyScrollChapterAssets(chapterIndex, bundle.externalCssUrls, bundle.inlineCss);
+        }
 
         const newSection = this.cache.takePreparedSection(chapterIndex) ?? parseChapterSection(bundle, chapterIndex)!;
 
@@ -709,6 +1692,17 @@ export class StageManager {
 
         this.activeSection = newSection;
         this.observeActiveSectionResize(newSection);
+        if (!isPaged()) {
+            this.scrollChapters = [{
+                chapterIndex,
+                section: newSection,
+                bundle,
+                top: 0,
+                height: 0
+            }];
+            this.observeSectionImages(newSection);
+            this.syncScrollBodyClasses();
+        }
         return { section: newSection, bodyClasses: bundle.bodyClasses };
     }
 
@@ -759,6 +1753,10 @@ export class StageManager {
             window.history.replaceState(null, '', url);
         }
 
+        if (!isPaged()) {
+            this.recomputeScrollChapterBoundaries();
+        }
+
         const activeSearchAnchor = this.syncHighlightsForSection(section, chapterIndex);
         const hasExplicitTarget = toEnd ||
             activeSearchAnchor != null ||
@@ -782,6 +1780,9 @@ export class StageManager {
                 return false;
             }
             const activeEngine = this.getActiveLayoutEngine();
+            if (!isPaged()) {
+                this.recomputeScrollChapterBoundaries();
+            }
             activeEngine.updateMetrics(section);
             if (hasExplicitTarget || this.userInteractionEpoch !== epoch) {
                 activeEngine.scrollToChapter(section, toEnd, initialProgress, initialCharOffset, targetImagePath, this.activeSearchAnchor, targetAnchor);
@@ -859,6 +1860,9 @@ export class StageManager {
             notifyAutoScrollChapterReady();
             this.notifyNavigationComplete(requestId, resolvedChapter, true);
             this.cache.scheduleWindowPreload(resolvedChapter);
+            if (!isPaged()) {
+                this.captureReadingAnchor();
+            }
             if (this.activeTtsAnchor && this.ttsHighlightTarget?.autoScroll && this.ttsHighlightTarget.chapterIndex === resolvedChapter) {
                 const ttsRect = this.activeTtsAnchor.getClientRect();
                 if (ttsRect) {
@@ -952,6 +1956,9 @@ export class StageManager {
             if (!frameActive || epoch !== this.stageEpoch) return;
 
             const activeEngine = this.getActiveLayoutEngine();
+            if (!isPaged()) {
+                this.recomputeScrollChapterBoundaries();
+            }
             activeEngine.updateMetrics(currentSection ?? undefined);
             const activeSearchAnchor = this.syncHighlightsForSection(currentSection, this.currentChapterIndex);
             this.finishTransition(epoch, wasMounted);
@@ -960,6 +1967,9 @@ export class StageManager {
             notifyAutoScrollChapterReady();
             if (requestId && requestId > 0) {
                 this.notifyNavigationComplete(requestId, this.currentChapterIndex, true);
+            }
+            if (!isPaged()) {
+                this.captureReadingAnchor();
             }
             this.checkScrollState();
         } catch (err: any) {
@@ -1081,11 +2091,26 @@ export class StageManager {
         this.scrollLayout.clearScrollGuide();
         const currentIdx = this.getCurrentChapterIndex();
         const currentSection = this.resolveActiveSection(currentIdx);
+        const currentEntry = this.getScrollChapterEntry(currentIdx);
         let currentBlockIndex = 0;
         if (currentSection) {
             const isPrevPaged = wasPaged ?? !isPaged();
             currentBlockIndex = (isPrevPaged ? this.pagedLayout : this.scrollLayout).getVisibleBlockIndex(currentSection);
             currentSection.style.transform = '';
+        }
+        const currentBundle = currentEntry?.bundle ?? this.cache.get(currentIdx) ?? {
+            chapterIndex: currentIdx,
+            externalCssUrls: [],
+            inlineCss: '',
+            bodyClasses: [],
+            sectionHtml: ''
+        };
+        this.resetSeamlessScrollState();
+        if (typeof document !== 'undefined' && document.body) {
+            const sections = Array.from(document.body.querySelectorAll<HTMLElement>('section.mr-chapter'));
+            for (const sec of sections) {
+                if (sec !== currentSection) sec.remove();
+            }
         }
 
         if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
@@ -1093,6 +2118,13 @@ export class StageManager {
         }
 
         if (currentSection) {
+            if (isPaged()) {
+                this.clearScrollChapterAssets();
+                this.applyChapterAssets(currentBundle.externalCssUrls, currentBundle.inlineCss);
+            } else {
+                this.clearChapterAssets();
+                this.applyScrollChapterAssets(currentIdx, currentBundle.externalCssUrls, currentBundle.inlineCss);
+            }
             const engine = this.getActiveLayoutEngine();
             engine.markDirty();
             engine.mount({
@@ -1102,7 +2134,23 @@ export class StageManager {
                     (cls) => !cls.startsWith('mr-') && !LAYOUT_MANAGED_CLASSES.has(cls)
                 )
             });
+            this.observeActiveSectionResize(currentSection);
+            if (!isPaged()) {
+                this.scrollChapters = [{
+                    chapterIndex: currentIdx,
+                    section: currentSection,
+                    bundle: currentBundle,
+                    top: 0,
+                    height: 0
+                }];
+                this.observeSectionImages(currentSection);
+                this.syncScrollBodyClasses();
+                this.recomputeScrollChapterBoundaries();
+            }
             engine.restoreProgress(0, currentBlockIndex, currentIdx);
+            if (!isPaged()) {
+                this.captureReadingAnchor();
+            }
         } else {
             this.cancelPendingRafs();
             this.stageEpoch += 1;
@@ -1119,6 +2167,7 @@ export class StageManager {
         this.ttsHighlightTarget = null;
         this.activeSection = null;
         this.observeActiveSectionResize(null);
+        this.resetSeamlessScrollState();
         this.stageEpoch += 1;
         this.cancelPendingRafs();
         this.scrollLayout.destroy();
@@ -1130,13 +2179,13 @@ export class StageManager {
             this.cache.clear();
         }
         if (typeof document !== 'undefined' && document.body) {
-            const sections = document.body.querySelectorAll<HTMLElement>('section.mr-chapter');
+            const sections = Array.from(document.body.querySelectorAll<HTMLElement>('section.mr-chapter'));
             if (preserveCache && this.currentChapterIndex >= 0 && sections.length > 0) {
-                const activeSection = sections[0];
+                const activeSection = sections.find((sec) => sec.getAttribute('data-chapter-index') === String(this.currentChapterIndex)) ?? sections[0];
                 activeSection.remove();
                 this.cache.retainPreparedSection(this.currentChapterIndex, activeSection);
-                for (let i = 1; i < sections.length; i++) {
-                    sections[i].remove();
+                for (const sec of sections) {
+                    if (sec !== activeSection) sec.remove();
                 }
             } else {
                 sections.forEach((sec) => sec.remove());
@@ -1160,7 +2209,10 @@ export class StageManager {
         this.sectionResizeObserver?.disconnect();
         this.sectionResizeObserver = null;
         this.observedSection = null;
-        this.observedSectionExtent = 0;
+        this.observedSectionExtents.clear();
+        setAutoScrollTickCallback(null);
+        setAutoScrollEndCallback(null);
+        setAutoScrollProgressCallback(null);
         if (typeof document !== 'undefined' && typeof document.fonts?.removeEventListener === 'function') {
             document.fonts.removeEventListener('loadingdone', this.onExternalAssetSettled);
         }

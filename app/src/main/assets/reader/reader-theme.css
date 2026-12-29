@@ -769,6 +769,13 @@ html.scroll-mode.writing-horizontal {
     overflow-y: auto;
     overscroll-behavior-y: contain !important;
     overscroll-behavior-x: none !important;
+    /* 无缝跨章由 Stage 自行做回收/前插滚动补偿，关闭浏览器滚动锚定避免双重修正 */
+    overflow-anchor: none;
+}
+
+/* 无缝跨章：上一章最后一行与下一章标题之间保留正常段距 */
+.scroll-mode section.mr-chapter + section.mr-chapter {
+    margin-block-start: var(--reader-para-spacing, 12px);
 }
 
 body.scroll-mode,
@@ -802,6 +809,7 @@ html.scroll-mode.writing-vertical-rl {
     overflow-y: hidden;
     overscroll-behavior-x: contain !important;
     overscroll-behavior-y: none !important;
+    overflow-anchor: none;
 }
 
 body.scroll-mode.writing-vertical-rl {

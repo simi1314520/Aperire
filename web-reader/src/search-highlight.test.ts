@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeEach, afterEach } from 'bun:test';
-import { applySearchHighlightsToSection, clearSearchHighlights } from './search-highlight';
+import { applySearchHighlightsToSection, applySearchHighlightsToSections, clearSearchHighlights } from './search-highlight';
 import { BLOCK_SELECTOR } from './utils';
 
 class MockNode {
@@ -196,5 +196,42 @@ describe('search-highlight', () => {
         });
         expect(cleared.totalMatches).toBe(0);
         expect(highlightStore.size).toBe(0);
+    });
+
+    it('highlights matches across multiple mounted sections and anchors the active chapter match', () => {
+        const block0 = new MockElement('p', [new MockText('alpha beta')]);
+        const block1 = new MockElement('p', [new MockText('beta gamma')]);
+        const section0 = new MockElement('section', [block0]);
+        const section1 = new MockElement('section', [block1]);
+        section0.setQueryBlocks([block0]);
+        section1.setQueryBlocks([block1]);
+
+        const result = applySearchHighlightsToSections([
+            {
+                section: section0 as unknown as HTMLElement,
+                chapterIndex: 0,
+                blocks: [block0 as unknown as HTMLElement]
+            },
+            {
+                section: section1 as unknown as HTMLElement,
+                chapterIndex: 1,
+                blocks: [block1 as unknown as HTMLElement]
+            }
+        ], {
+            query: 'beta',
+            activeChapterIndex: 1,
+            activeBlockIndex: 0,
+            activeOccurrenceInBlock: 0,
+            activeOccurrenceInChapter: 0
+        });
+
+        expect(result.totalMatches).toBe(2);
+        expect(result.activeAnchor?.blockIndex).toBe(0);
+        const hitHighlight = highlightStore.get('mr-search-hit');
+        const activeHighlight = highlightStore.get('mr-search-active');
+        expect(hitHighlight?.ranges.length).toBe(1);
+        expect(activeHighlight?.ranges.length).toBe(1);
+        const activeRange = activeHighlight!.ranges[0] as unknown as MockRange;
+        expect(activeRange.startContainer).toBe(block1.childNodes[0]);
     });
 });

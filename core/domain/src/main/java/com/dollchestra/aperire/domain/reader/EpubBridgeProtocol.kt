@@ -487,6 +487,12 @@ sealed class ReaderOutboundEvent {
     data object NextChapter : ReaderOutboundEvent()
 
     @Serializable
+    @SerialName("CHAPTER_ACTIVATED")
+    data class ChapterActivated(
+        val chapterIndex: Int
+    ) : ReaderOutboundEvent()
+
+    @Serializable
     @SerialName("AUTO_SCROLL_PAUSED")
     data object AutoScrollPaused : ReaderOutboundEvent()
 
@@ -495,6 +501,10 @@ sealed class ReaderOutboundEvent {
     data class AutoScrollPauseState(
         val paused: Boolean = false
     ) : ReaderOutboundEvent()
+
+    @Serializable
+    @SerialName("AUTO_SCROLL_FINISHED")
+    data object AutoScrollFinished : ReaderOutboundEvent()
 
     @Serializable
     @SerialName("HAPTIC")
